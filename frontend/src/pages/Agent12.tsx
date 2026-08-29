@@ -1,7 +1,7 @@
 import { motion } from 'framer-motion';
 import { useNavigate } from 'react-router-dom';
 import { Cpu, ArrowLeft } from 'lucide-react';
-import { Card } from '../components/ui/card';
+import { NotShipped } from '../components/ui/NotShipped';
 
 export const Agent12 = () => {
   const navigate = useNavigate();
@@ -22,6 +22,7 @@ export const Agent12 = () => {
         </div>
       </div>
       <div className="max-w-7xl mx-auto px-6 py-16">
+        <NotShipped kind="removed" reason="Agent 12 was deleted in the rescue. Every one of its _run_agent_N methods was a 0.1-second sleep followed by a hardcoded success result -- it reported a successful twelve-agent pipeline without calling a single agent. seraphs/pipeline.py does the orchestration now." />
         <div className="mb-12 p-8 bg-gradient-to-r from-pink-900/30 to-purple-900/30 border border-pink-500/30 rounded-2xl">
           <h2 className="text-2xl font-bold mb-4 text-pink-400">🌍 Global Novelty</h2>
           <p className="text-gray-300 text-lg leading-relaxed mb-4">
@@ -51,20 +52,19 @@ export const Agent12 = () => {
             </ul>
           </div>
           <div className="space-y-6">
-            <Card className="bg-gray-800/50 border-gray-700 p-6">
-              <h3 className="text-xl font-semibold mb-4">Orchestration Stats</h3>
-              <div className="space-y-4">
-                <div><div className="flex justify-between mb-2"><span className="text-gray-400">Workflows Executed</span><span className="font-bold">12,847</span></div></div>
-                <div><div className="flex justify-between mb-2"><span className="text-gray-400">Success Rate</span><span className="font-bold text-green-400">98.7%</span></div></div>
-                <div><div className="flex justify-between mb-2"><span className="text-gray-400">Avg Latency</span><span className="font-bold text-green-400">2.3s</span></div></div>
-              </div>
-            </Card>
+            <div className="bg-gray-800/50 border border-gray-700 rounded-xl p-6">
+              <h3 className="text-xl font-semibold mb-2">Metrics</h3>
+              <p className="text-gray-400">
+                None. This agent produces no output, so there is nothing to measure. The
+                numbers that used to sit here were hardcoded in this file.
+              </p>
+            </div>
           </div>
         </div>
         <div className="mt-16 text-center">
-          <div className="inline-flex items-center gap-3 bg-green-900/20 border border-green-500/30 px-8 py-4 rounded-full">
-            <div className="w-3 h-3 bg-green-500 rounded-full animate-pulse" />
-            <span className="text-green-400 font-semibold text-lg">Agent 12: Operational & Orchestrating</span>
+          <div className="inline-flex items-center gap-3 bg-gray-800/60 border border-gray-600 px-8 py-4 rounded-full">
+            <div className="w-3 h-3 bg-gray-500 rounded-full" />
+            <span className="text-gray-300 font-semibold text-lg">Agent 12: Removed</span>
           </div>
         </div>
       </div>

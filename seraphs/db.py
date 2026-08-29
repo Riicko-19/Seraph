@@ -868,6 +868,16 @@ class Store:
                 raise ValueError(
                     f"dead letter {dead_letter_id} has no source_id; nothing to replay"
                 )
+            if row.fault == "fabrication":
+                # A rejected citation is not failed work. Nothing errored: the
+                # model cited something that was not in the document, and the
+                # pipeline correctly refused to write it. Re-running extraction
+                # cannot "fix" that, and stamping `replayed_at` would erase a
+                # quality measurement that feeds runs.fabrication_rate.
+                raise ValueError(
+                    f"dead letter {dead_letter_id} is a rejected citation, not a failure; "
+                    "there is no work to replay"
+                )
             item = WorkItem(
                 run_id=None, stage=row.stage, source_id=row.source_id,
                 snapshot_id=row.payload_ref if str(row.payload_ref).startswith("snap-") else None,
@@ -878,6 +888,161 @@ class Store:
             row.replayed_at = now_utc()
             s.flush()
             return item.id
+
+    # -- read models (what the API serves) ---------------------------------
+    #
+    # These live here rather than in `main.py` so a route handler is a call and
+    # a return. Every number below is a COUNT or an AVG over rows that exist:
+    # none of them has a floor, a default, or a "looks better than empty"
+    # fallback. An empty database reports zeros because there is nothing there.
+
+    def migration_state(self) -> tuple[Optional[str], Optional[str]]:
+        """`(applied revision, head revision)`. Either may be None.
+
+        `applied is None` means the file has never been migrated; `applied !=
+        head` means it is behind. This is what separates readiness from
+        liveness: the process is up either way, but it must not take traffic
+        against a schema it does not understand.
+        """
+        from alembic.config import Config
+        from alembic.runtime.migration import MigrationContext
+        from alembic.script import ScriptDirectory
+
+        ini = Path(__file__).resolve().parents[1] / "alembic.ini"
+        head = ScriptDirectory.from_config(Config(str(ini))).get_current_head() if ini.exists() else None
+        with self.engine.connect() as conn:
+            return MigrationContext.configure(conn).get_current_revision(), head
+
+    def metrics(self) -> dict[str, Any]:
+        """The dashboard's numbers.
+
+        `avg_confidence` is None, not 0.0, when nothing has been extracted --
+        zero confidence is a measurement, "we have measured nothing" is not.
+        `obligations_degraded` is carried separately because an obligation
+        produced without model judgement is not the same fact as one produced
+        with it, and a compliance dashboard that adds them together is lying.
+        """
+        from sqlalchemy import func
+
+        def count(model, *where) -> int:
+            return int(s.scalar(select(func.count()).select_from(model).where(*where)) or 0)
+
+        with self.session_factory() as s:
+            last_run = s.scalars(select(Run).order_by(Run.started_at.desc()).limit(1)).first()
+            return {
+                "sources_monitored": count(Source, Source.enabled.is_(True)),
+                "sources_total": count(Source),
+                "snapshots": count(SnapshotRow),
+                "obligations_extracted": count(ObligationRow),
+                "obligations_degraded": count(ObligationRow, ObligationRow.degraded.is_(True)),
+                "obligations_by_producer": dict(
+                    s.execute(
+                        select(ObligationRow.produced_by, func.count())
+                        .group_by(ObligationRow.produced_by)
+                    ).all()
+                ),
+                "avg_confidence": s.scalar(select(func.avg(ObligationRow.confidence))),
+                "rejected_citations": count(DeadLetter, DeadLetter.fault == "fabrication"),
+                "runs": count(Run),
+                "dead_letters_open": count(DeadLetter, DeadLetter.replayed_at.is_(None)),
+                "last_run": None if last_run is None else {
+                    "run_id": last_run.run_id,
+                    "outcome": last_run.outcome,
+                    "started_at": last_run.started_at,
+                    "finished_at": last_run.finished_at,
+                    "fabrication_rate": last_run.fabrication_rate,
+                    "notes": last_run.notes,
+                },
+            }
+
+    def source_rows(self) -> list[dict[str, Any]]:
+        """Every source with its breaker. `breaker_state` and `last_error` are
+        on the same row on purpose: "why is this source being skipped" is one
+        question, not two lookups."""
+        with self.session_factory() as s:
+            return [
+                {
+                    "id": r.id, "name": r.name, "url": r.url, "type": r.type,
+                    "priority": r.priority, "enabled": r.enabled,
+                    "breaker_state": r.breaker_state,
+                    "consecutive_failures": r.consecutive_failures,
+                    "last_fetch": r.last_fetch_at,
+                    "last_error": r.last_error,
+                }
+                for r in s.scalars(select(Source).order_by(Source.id))
+            ]
+
+    def obligation_rows(self, *, limit: int = 100) -> list[dict[str, Any]]:
+        """Extracted obligations, newest first, each carrying its provenance.
+
+        `produced_by` and `degraded` are not optional decoration -- they are
+        what separates "a model read this and cited it" from "no model was
+        reachable". Serving the text without them would put the two on screen
+        as the same thing.
+        """
+        with self.session_factory() as s:
+            rows = s.execute(
+                select(ObligationRow, SnapshotRow.source_name, SnapshotRow.url)
+                .outerjoin(SnapshotRow, SnapshotRow.snapshot_id == ObligationRow.snapshot_id)
+                .order_by(ObligationRow.id.desc())
+                .limit(limit)
+            ).all()
+            return [
+                {
+                    "id": o.id, "text": o.text, "summary": o.summary,
+                    "type": o.obligation_type, "confidence": o.confidence,
+                    "deadline": o.deadline, "evidence_ref": o.evidence_ref,
+                    "produced_by": o.produced_by, "degraded": o.degraded,
+                    "snapshot_id": o.snapshot_id, "source": source_name, "url": url,
+                    "created_at": o.created_at,
+                }
+                for o, source_name, url in rows
+            ]
+
+    def recent_runs(self, *, limit: int = 20) -> list[dict[str, Any]]:
+        """Runs newest first, each with its ledger rows folded into
+        `{stage: {state: count}}` -- the per-stage outcome, from the ledger the
+        pipeline actually wrote, rather than a summary the run reported about
+        itself."""
+        from sqlalchemy import func
+
+        with self.session_factory() as s:
+            runs = list(s.scalars(select(Run).order_by(Run.started_at.desc()).limit(limit)))
+            stages: dict[str, dict[str, dict[str, int]]] = {}
+            if runs:
+                for run_id, stage, state, n in s.execute(
+                    select(WorkItem.run_id, WorkItem.stage, WorkItem.state, func.count())
+                    .where(WorkItem.run_id.in_([r.run_id for r in runs]))
+                    .group_by(WorkItem.run_id, WorkItem.stage, WorkItem.state)
+                ):
+                    stages.setdefault(run_id, {}).setdefault(stage, {})[state] = n
+            return [
+                {
+                    "run_id": r.run_id, "started_at": r.started_at,
+                    "finished_at": r.finished_at, "outcome": r.outcome,
+                    "notes": r.notes,
+                    # NULL, not 0.0: a run that extracted nothing has no
+                    # fabrication rate to report, and 0.0 would read as clean.
+                    "fabrication_rate": r.fabrication_rate,
+                    "stages": stages.get(r.run_id, {}),
+                }
+                for r in runs
+            ]
+
+    def dead_letter_rows(self, *, limit: int = 100, unreplayed_only: bool = False) -> list[dict[str, Any]]:
+        with self.session_factory() as s:
+            q = select(DeadLetter).order_by(DeadLetter.id.desc()).limit(limit)
+            if unreplayed_only:
+                q = q.where(DeadLetter.replayed_at.is_(None))
+            return [
+                {
+                    "id": d.id, "run_id": d.run_id, "stage": d.stage,
+                    "source_id": d.source_id, "fault": d.fault, "error": d.error,
+                    "payload_ref": d.payload_ref, "replayed_at": d.replayed_at,
+                    "created_at": d.created_at,
+                }
+                for d in s.scalars(q)
+            ]
 
     # -- backup ------------------------------------------------------------
 

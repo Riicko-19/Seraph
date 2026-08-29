@@ -4,13 +4,18 @@ import { FloatingCard } from '../components/ui/FloatingCard';
 import { GlassPanel } from '../components/ui/GlassPanel';
 import { Database, FileText, RefreshCw, CheckCircle, AlertCircle } from 'lucide-react';
 
-const API_URL = 'http://localhost:8000';
+import { API_URL } from '../config';
 
 interface Source {
   name: string;
   url: string;
   priority: string;
   last_fetch?: string;
+  // Why a source is (or is not) being fetched. `breaker_state` other than
+  // "closed" means the pipeline is deliberately skipping it.
+  breaker_state?: string;
+  consecutive_failures?: number;
+  last_error?: string | null;
 }
 
 export const Agent1 = () => {
@@ -88,9 +93,10 @@ export const Agent1 = () => {
           <div>
             <h2 className="text-3xl font-bold mb-6">Overview</h2>
             <p className="text-gray-300 text-lg leading-relaxed mb-8">
-              Agent 1 continuously monitors 20+ regulatory sources including RBI, SEBI, IRDAI,
-              and international bodies. It performs real-time ingestion every 2 minutes with
-              intelligent deduplication and change detection.
+              Agent 1 fetches the regulatory sources configured in the database — RBI, SEBI,
+              IRDAI and others — extracts their visible text, and hashes it. Runs are
+              scheduled by priority: critical sources every 6 hours, high priority daily,
+              the rest weekly.
             </p>
 
             <h3 className="text-2xl font-bold mb-4">Key Features</h3>
@@ -105,15 +111,15 @@ export const Agent1 = () => {
               </li>
               <li className="flex items-start gap-3">
                 <div className="w-2 h-2 bg-blue-500 rounded-full mt-2" />
-                <span><strong>Distributed locking:</strong> Redis-based coordination prevents duplicate processing</span>
+                <span><strong>Idempotent ingest:</strong> UNIQUE(source_id, sha256) means re-running a fetch cannot duplicate a snapshot — no Redis, no lock service</span>
               </li>
               <li className="flex items-start gap-3">
                 <div className="w-2 h-2 bg-blue-500 rounded-full mt-2" />
-                <span><strong>Smart retry logic:</strong> Exponential backoff with circuit breakers</span>
+                <span><strong>Smart retry logic:</strong> Exponential backoff with per-source circuit breakers, persisted across restarts</span>
               </li>
               <li className="flex items-start gap-3">
                 <div className="w-2 h-2 bg-blue-500 rounded-full mt-2" />
-                <span><strong>2-minute polling:</strong> Near real-time updates with configurable priority</span>
+                <span><strong>Priority scheduling:</strong> 6-hourly for critical sources, daily and weekly for the rest</span>
               </li>
             </ul>
           </div>
@@ -190,6 +196,12 @@ export const Agent1 = () => {
                   <div className="flex-1">
                     <h3 className="font-semibold text-lg">{source.name}</h3>
                     <p className="text-sm text-gray-400 mt-1">{source.url}</p>
+                    {source.breaker_state && source.breaker_state !== 'closed' && (
+                      <p className="text-sm text-red-400 mt-1">
+                        Breaker {source.breaker_state} after {source.consecutive_failures} consecutive
+                        failures — not being fetched{source.last_error ? `: ${source.last_error}` : ''}
+                      </p>
+                    )}
                   </div>
                   <div className="flex items-center gap-4">
                     <span
@@ -202,7 +214,12 @@ export const Agent1 = () => {
                     >
                       {source.priority}
                     </span>
-                    <div className="w-2 h-2 bg-green-500 rounded-full animate-pulse" />
+                    <div
+                      className={`w-2 h-2 rounded-full ${source.breaker_state && source.breaker_state !== 'closed'
+                        ? 'bg-red-500'
+                        : 'bg-green-500 animate-pulse'
+                        }`}
+                    />
                   </div>
                 </div>
               </motion.div>

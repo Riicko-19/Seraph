@@ -7,13 +7,18 @@ import { GlassPanel } from '../components/ui/GlassPanel';
 import { Shield, Zap, TrendingUp, Clock, RefreshCw } from 'lucide-react';
 import { getAgentColor } from '../theme';
 
-// API Base URL
-const API_URL = 'http://localhost:8000';
+import { API_URL } from '../config';
 
 interface AgentStatus {
     id: number;
     name: string;
+    // What the backend reports for this agent. `removed` and `not_implemented`
+    // are first-class: three of these agents were deleted for simulating their
+    // own output and five are on disk wired to nothing. Rendering them as
+    // "active" is the failure this rescue exists to undo.
+    state: 'operational' | 'not_implemented' | 'removed';
     status: 'active' | 'warning' | 'error' | 'idle';
+    note?: string;
 }
 
 interface Activity {
@@ -25,9 +30,22 @@ interface Activity {
 interface SystemMetrics {
     sources_monitored: number;
     obligations_extracted: number;
-    avg_confidence: number;
-    cost_today: number;
+    obligations_degraded: number;
+    avg_confidence: number | null;
+    rejected_citations: number;
 }
+
+const AGENT_DOT: Record<string, AgentStatus['status']> = {
+    operational: 'active',
+    not_implemented: 'idle',
+    removed: 'error',
+};
+
+const LABEL: Record<string, string> = {
+    operational: 'running',
+    not_implemented: 'not implemented',
+    removed: 'removed',
+};
 
 export const Home = () => {
     const [agents, setAgents] = useState<AgentStatus[]>([]);
@@ -42,22 +60,20 @@ export const Home = () => {
             const response = await fetch(`${API_URL}/api/health`);
             const data = await response.json();
 
-            const agentList: AgentStatus[] = [
-                { id: 1, name: 'Discovery', status: data.agents.agent_1 === 'operational' ? 'active' : 'error' },
-                { id: 2, name: 'Authenticity', status: data.agents.agent_2 === 'operational' ? 'active' : 'error' },
-                { id: 3, name: 'Diff Classifier', status: data.agents.agent_3 === 'operational' ? 'active' : 'error' },
-                { id: 4, name: 'Legal Intelligence', status: data.agents.agent_4 === 'operational' ? 'active' : 'error' },
-                { id: 5, name: 'MAAD Debate', status: data.agents.agent_5 === 'operational' ? 'active' : 'error' },
-                { id: 6, name: 'Knowledge Graph', status: data.agents.agent_6 === 'operational' ? 'active' : 'error' },
-                { id: 7, name: 'Oracle API', status: data.agents.agent_7 === 'operational' ? 'active' : 'error' },
-                { id: 8, name: 'Remediation', status: data.agents.agent_8 === 'operational' ? 'active' : 'error' },
-                { id: 9, name: 'Blockchain', status: data.agents.agent_9 === 'operational' ? 'active' : 'error' },
-                { id: 10, name: 'Workflow', status: data.agents.agent_10 === 'operational' ? 'active' : 'error' },
-                { id: 11, name: 'AgentOps', status: data.agents.agent_11 === 'operational' ? 'active' : 'error' },
-                { id: 12, name: 'Orchestrator', status: data.agents.agent_12 === 'operational' ? 'active' : 'error' },
-            ];
-
-            setAgents(agentList);
+            // The list comes from the backend, names included. The old version
+            // hardcoded twelve entries and asked whether each was 'operational'
+            // -- against an endpoint that answered yes for all twelve,
+            // including three agents that had been deleted.
+            const detail = data.agent_detail || {};
+            setAgents(
+                Object.entries(detail).map(([key, meta]: [string, any]) => ({
+                    id: Number(key.replace('agent_', '')),
+                    name: meta.name,
+                    state: meta.status,
+                    status: AGENT_DOT[meta.status] ?? 'idle',
+                    note: meta.note,
+                })).sort((a, b) => a.id - b.id)
+            );
         } catch (error) {
             console.error('Failed to fetch agent status:', error);
         }
@@ -74,17 +90,25 @@ export const Home = () => {
         }
     };
 
-    // Fetch recent activities (mock for now, will be real-time later)
+    // Real runs from the ledger. This used to be five invented lines --
+    // "MAAD debate completed", "Blockchain anchor created" -- naming agents
+    // that no longer exist, timestamped with arithmetic on the clock.
     const fetchActivities = async () => {
-        const now = new Date();
-        const mockActivities: Activity[] = [
-            { time: `${Math.floor((now.getTime() - lastUpdate.getTime()) / 60000)} min ago`, text: 'Agent 1 fetched RBI data (198 KB)', status: 'success' },
-            { time: `${Math.floor((now.getTime() - lastUpdate.getTime()) / 60000) + 3} min ago`, text: `MAAD debate completed (confidence: ${metrics?.avg_confidence ? Math.round(metrics.avg_confidence * 100) : 73}%)`, status: 'success' },
-            { time: `${Math.floor((now.getTime() - lastUpdate.getTime()) / 60000) + 6} min ago`, text: 'Knowledge graph updated (10 nodes)', status: 'success' },
-            { time: `${Math.floor((now.getTime() - lastUpdate.getTime()) / 60000) + 10} min ago`, text: 'Blockchain anchor created', status: 'success' },
-            { time: `${Math.floor((now.getTime() - lastUpdate.getTime()) / 60000) + 13} min ago`, text: 'Pipeline executed successfully (1.01s)', status: 'success' },
-        ];
-        setActivities(mockActivities);
+        try {
+            const response = await fetch(`${API_URL}/admin/runs?limit=5`);
+            const data = await response.json();
+            setActivities((data.runs || []).map((run: any) => ({
+                time: run.started_at ? new Date(run.started_at).toLocaleString() : 'not started',
+                text: `${run.run_id} — ${run.outcome ?? 'in progress'}`
+                    + (run.notes ? ` (${run.notes})` : '')
+                    + (run.fabrication_rate == null
+                        ? ''
+                        : ` · fabrication rate ${Math.round(run.fabrication_rate * 100)}%`),
+                status: run.outcome === 'success' ? 'success' : 'warning',
+            })));
+        } catch (error) {
+            console.error('Failed to fetch runs:', error);
+        }
     };
 
     // Initial load
@@ -124,11 +148,18 @@ export const Home = () => {
         setLastUpdate(new Date());
     };
 
+    // Every tile is a count from the database, and a dash when there is nothing
+    // to count. The previous four were '20+', '95%', '1.01s' and '$60' -- three
+    // of them literals with no data behind them at all.
     const stats = [
-        { label: 'Sources Monitored', value: metrics?.sources_monitored || '20+', icon: Shield },
-        { label: 'Accuracy Rate', value: metrics?.avg_confidence ? `${Math.round(metrics.avg_confidence * 100)}%` : '95%', icon: TrendingUp },
-        { label: 'Processing Time', value: '1.01s', icon: Zap },
-        { label: 'Cost/Month', value: `$${metrics?.cost_today ? (metrics.cost_today * 30).toFixed(0) : '60'}`, icon: Clock },
+        { label: 'Sources Monitored', value: metrics?.sources_monitored ?? '—', icon: Shield },
+        {
+            label: 'Avg Confidence',
+            value: metrics?.avg_confidence == null ? '—' : `${Math.round(metrics.avg_confidence * 100)}%`,
+            icon: TrendingUp,
+        },
+        { label: 'Obligations Extracted', value: metrics?.obligations_extracted ?? '—', icon: Zap },
+        { label: 'Rejected Citations', value: metrics?.rejected_citations ?? '—', icon: Clock },
     ];
 
     if (loading && agents.length === 0) {
@@ -206,8 +237,10 @@ export const Home = () => {
                         animate={{ opacity: 1 }}
                         transition={{ delay: 0.4 }}
                     >
-                        12 specialized AI agents working in harmony to monitor {metrics?.sources_monitored || 20}+ regulatory
-                        sources, achieving {metrics?.avg_confidence ? Math.round(metrics.avg_confidence * 100) : 95}% accuracy with blockchain-anchored verification.
+                        {agents.filter(a => a.state === 'operational').length} of {agents.length} agents
+                        are implemented and running. They monitor {metrics?.sources_monitored ?? 0} regulatory
+                        sources: fetch, hash, diff, and extract obligations whose every citation is
+                        checked against the source document.
                     </motion.p>
 
                     <motion.div
@@ -275,12 +308,20 @@ export const Home = () => {
                                     transition={{ delay: 0.05 * index }}
                                 >
                                     <div
-                                        className="w-2 h-2 rounded-full animate-pulse"
-                                        style={{ backgroundColor: color.bg }}
+                                        className={`w-2 h-2 rounded-full ${agent.state === 'operational' ? 'animate-pulse' : ''}`}
+                                        style={{
+                                            backgroundColor: agent.state === 'operational' ? color.bg : '#4B5563',
+                                        }}
                                     />
                                     <div className="flex-1">
                                         <p className="text-sm font-medium">Agent {agent.id}</p>
                                         <p className="text-xs text-gray-400">{agent.name}</p>
+                                        <p
+                                            className={`text-xs mt-1 ${agent.state === 'operational' ? 'text-green-400' : 'text-gray-500'}`}
+                                            title={agent.note}
+                                        >
+                                            {LABEL[agent.state] ?? agent.state}
+                                        </p>
                                     </div>
                                     <StatusIndicator status={agent.status} />
                                 </motion.div>

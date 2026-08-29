@@ -12,7 +12,7 @@ import {
     Cloud, Wrench, Lock, Layout, BarChart, Cpu, ArrowLeft
 } from 'lucide-react';
 
-const API_URL = 'http://localhost:8000';
+import { API_URL } from '../config';
 
 const agents = [
     { id: 1, name: 'Discovery & Ingestion', icon: Database, desc: 'Monitors 20+ regulatory sources in real-time', color: '#3B82F6' },
@@ -29,18 +29,34 @@ const agents = [
     { id: 12, name: 'Orchestrator', icon: Cpu, desc: 'Coordinates all agents', color: '#FF5F6D' },
 ];
 
+interface Metrics {
+    sources: number | null;
+    accuracy: number | null;
+    obligations: number | null;
+    rejected: number | null;
+}
+
+const show = (v: number | null, suffix = '') => (v === null ? '—' : `${v}${suffix}`);
+
 export const Dashboard = () => {
     const navigate = useNavigate();
-    const [metrics, setMetrics] = useState({ sources: 20, accuracy: 95, obligations: 7 });
+    // null means "not measured yet" and renders as a dash. These used to start
+    // at 20/95/7 and fall back to 20/95/7 via `||`, so an empty database and a
+    // dead backend both displayed the same confident numbers as a real run.
+    const [metrics, setMetrics] = useState<Metrics>({
+        sources: null, accuracy: null, obligations: null, rejected: null,
+    });
 
     useEffect(() => {
         fetch(`${API_URL}/api/metrics`)
             .then(res => res.json())
             .then(data => {
                 setMetrics({
-                    sources: data.sources_monitored || 20,
-                    accuracy: data.avg_confidence ? Math.round(data.avg_confidence * 100) : 95,
-                    obligations: data.obligations_extracted || 7
+                    sources: data.sources_monitored ?? null,
+                    // avg_confidence is null until something has been extracted.
+                    accuracy: data.avg_confidence == null ? null : Math.round(data.avg_confidence * 100),
+                    obligations: data.obligations_extracted ?? null,
+                    rejected: data.rejected_citations ?? null,
                 });
             })
             .catch(err => console.error('Failed to fetch metrics:', err));
@@ -129,10 +145,10 @@ export const Dashboard = () => {
                             <GlowCard glowColor="blue" customSize className="w-full h-48">
                                 <div className="flex flex-col justify-between h-full">
                                     <div>
-                                        <p className="text-gray-400 text-sm font-medium mb-2">Active Updates</p>
-                                        <p className="text-4xl font-bold text-white">{metrics.sources}</p>
+                                        <p className="text-gray-400 text-sm font-medium mb-2">Sources Monitored</p>
+                                        <p className="text-4xl font-bold text-white">{show(metrics.sources)}</p>
                                     </div>
-                                    <p className="text-xs text-gray-500">Regulatory Updates</p>
+                                    <p className="text-xs text-gray-500">Enabled in the database</p>
                                 </div>
                             </GlowCard>
                         </motion.div>
@@ -145,10 +161,10 @@ export const Dashboard = () => {
                             <GlowCard glowColor="purple" customSize className="w-full h-48">
                                 <div className="flex flex-col justify-between h-full">
                                     <div>
-                                        <p className="text-gray-400 text-sm font-medium mb-2">Urgent Deadlines</p>
-                                        <p className="text-4xl font-bold text-white">3</p>
+                                        <p className="text-gray-400 text-sm font-medium mb-2">Rejected Citations</p>
+                                        <p className="text-4xl font-bold text-white">{show(metrics.rejected)}</p>
                                     </div>
-                                    <p className="text-xs text-gray-500">Time-Sensitive</p>
+                                    <p className="text-xs text-gray-500">Quotes not found in the source</p>
                                 </div>
                             </GlowCard>
                         </motion.div>
@@ -161,10 +177,10 @@ export const Dashboard = () => {
                             <GlowCard glowColor="green" customSize className="w-full h-48">
                                 <div className="flex flex-col justify-between h-full">
                                     <div>
-                                        <p className="text-gray-400 text-sm font-medium mb-2">Open Obligations</p>
-                                        <p className="text-4xl font-bold text-white">{metrics.obligations}</p>
+                                        <p className="text-gray-400 text-sm font-medium mb-2">Obligations Extracted</p>
+                                        <p className="text-4xl font-bold text-white">{show(metrics.obligations)}</p>
                                     </div>
-                                    <p className="text-xs text-gray-500">Pending Review</p>
+                                    <p className="text-xs text-gray-500">Model-extracted, citation-verified</p>
                                 </div>
                             </GlowCard>
                         </motion.div>
@@ -177,10 +193,10 @@ export const Dashboard = () => {
                             <GlowCard glowColor="orange" customSize className="w-full h-48">
                                 <div className="flex flex-col justify-between h-full">
                                     <div>
-                                        <p className="text-gray-400 text-sm font-medium mb-2">System Health</p>
-                                        <p className="text-4xl font-bold text-white">{metrics.accuracy}%</p>
+                                        <p className="text-gray-400 text-sm font-medium mb-2">Avg Confidence</p>
+                                        <p className="text-4xl font-bold text-white">{show(metrics.accuracy, '%')}</p>
                                     </div>
-                                    <p className="text-xs text-gray-500">Overall Accuracy</p>
+                                    <p className="text-xs text-gray-500">Self-reported by the extractor</p>
                                 </div>
                             </GlowCard>
                         </motion.div>
