@@ -1,10 +1,31 @@
 import { motion } from 'framer-motion';
 import { useNavigate } from 'react-router-dom';
+import { useEffect, useState } from 'react';
 import { Brain, ArrowLeft } from 'lucide-react';
 import { Card } from '../components/ui/card';
+import { API_URL } from '../config';
+
+interface Extraction {
+    total: number;
+    degraded: number;
+    avg_confidence: number | null;
+    rejected_citations: number;
+    by_producer: Record<string, number>;
+}
 
 export const Agent4 = () => {
     const navigate = useNavigate();
+    const [stats, setStats] = useState<Extraction | null>(null);
+
+    useEffect(() => {
+        fetch(`${API_URL}/api/obligations?limit=1`)
+            .then(res => res.json())
+            .then(setStats)
+            .catch(err => console.error('Failed to fetch obligations:', err));
+    }, []);
+
+    const n = (v: number | null | undefined, suffix = '') => (v == null ? '—' : `${v}${suffix}`);
+
     return (
         <div className="min-h-screen bg-gray-900 text-white">
             <div className="bg-gray-800 border-b border-gray-700">
@@ -43,7 +64,7 @@ export const Agent4 = () => {
                         </p>
                         <h3 className="text-2xl font-bold mb-4">Key Features</h3>
                         <ul className="space-y-3 text-gray-300">
-                            <li className="flex items-start gap-3"><div className="w-2 h-2 bg-orange-500 rounded-full mt-2" /><span><strong>Multi-LLM Ensemble:</strong> Gemini + Claude + GPT-4 voting</span></li>
+                            <li className="flex items-start gap-3"><div className="w-2 h-2 bg-orange-500 rounded-full mt-2" /><span><strong>Provider fallback chain:</strong> Gemini first, then Claude or GPT-4 if configured — a chain, not a vote. With no provider reachable the stage degrades and writes zero obligations.</span></li>
                             <li className="flex items-start gap-3"><div className="w-2 h-2 bg-orange-500 rounded-full mt-2" /><span><strong>Evidence Linking:</strong> Source citations with character offsets</span></li>
                             <li className="flex items-start gap-3"><div className="w-2 h-2 bg-orange-500 rounded-full mt-2" /><span><strong>Confidence Scoring:</strong> Probabilistic output with reasoning</span></li>
                             <li className="flex items-start gap-3"><div className="w-2 h-2 bg-orange-500 rounded-full mt-2" /><span><strong>Structured Output:</strong> JSON schema validation</span></li>
@@ -51,11 +72,45 @@ export const Agent4 = () => {
                         </ul>
                     </div>
                     <div className="space-y-6">
+                        {/* Live, from /api/obligations. These four numbers used to be
+                            "1,842" and "89%", written into this file. */}
                         <Card className="bg-gray-800/50 border-gray-700 p-6">
                             <h3 className="text-xl font-semibold mb-4">Extraction Stats</h3>
                             <div className="space-y-4">
-                                <div><div className="flex justify-between mb-2"><span className="text-gray-400">Obligations Extracted</span><span className="font-bold">1,842</span></div></div>
-                                <div><div className="flex justify-between mb-2"><span className="text-gray-400">Avg Confidence</span><span className="font-bold text-green-400">89%</span></div></div>
+                                <div><div className="flex justify-between mb-2"><span className="text-gray-400">Obligations Extracted</span><span className="font-bold">{n(stats?.total)}</span></div></div>
+                                <div><div className="flex justify-between mb-2"><span className="text-gray-400">Avg Confidence</span><span className="font-bold text-green-400">{stats?.avg_confidence == null ? '—' : `${Math.round(stats.avg_confidence * 100)}%`}</span></div></div>
+                                <div>
+                                    <div className="flex justify-between mb-2">
+                                        <span className="text-gray-400">Produced While Degraded</span>
+                                        <span className="font-bold text-yellow-400">{n(stats?.degraded)}</span>
+                                    </div>
+                                    <p className="text-xs text-gray-500">
+                                        Written without model judgement. Not the same fact as an extracted one.
+                                    </p>
+                                </div>
+                                <div>
+                                    <div className="flex justify-between mb-2">
+                                        <span className="text-gray-400">Rejected Citations</span>
+                                        <span className="font-bold text-red-400">{n(stats?.rejected_citations)}</span>
+                                    </div>
+                                    <p className="text-xs text-gray-500">
+                                        Quotes the model produced that were not in the source document. Never persisted
+                                        as obligations; counted into the run's fabrication rate.
+                                    </p>
+                                </div>
+                                <div>
+                                    <p className="text-gray-400 mb-2">Produced by</p>
+                                    {stats && Object.keys(stats.by_producer || {}).length > 0 ? (
+                                        Object.entries(stats.by_producer).map(([model, count]) => (
+                                            <div key={model} className="flex justify-between text-sm">
+                                                <span className="text-gray-300">{model}</span>
+                                                <span className="font-bold">{count}</span>
+                                            </div>
+                                        ))
+                                    ) : (
+                                        <p className="text-sm text-gray-500">Nothing extracted yet.</p>
+                                    )}
+                                </div>
                             </div>
                         </Card>
                     </div>

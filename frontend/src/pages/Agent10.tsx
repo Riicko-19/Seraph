@@ -1,7 +1,7 @@
 import { motion } from 'framer-motion';
 import { useNavigate } from 'react-router-dom';
 import { Layout, ArrowLeft } from 'lucide-react';
-import { Card } from '../components/ui/card';
+import { NotShipped } from '../components/ui/NotShipped';
 
 export const Agent10 = () => {
   const navigate = useNavigate();
@@ -22,6 +22,7 @@ export const Agent10 = () => {
         </div>
       </div>
       <div className="max-w-7xl mx-auto px-6 py-16">
+        <NotShipped kind="not_implemented" reason="This page is the workflow UI. Its backend was a second mock that read JSON files which do not exist, so it always returned empty. The real API is main.py." />
         <div className="mb-12 p-8 bg-gradient-to-r from-teal-900/30 to-green-900/30 border border-teal-500/30 rounded-2xl">
           <h2 className="text-2xl font-bold mb-4 text-teal-400">🌍 Global Novelty</h2>
           <p className="text-gray-300 text-lg leading-relaxed mb-4">
@@ -51,20 +52,19 @@ export const Agent10 = () => {
             </ul>
           </div>
           <div className="space-y-6">
-            <Card className="bg-gray-800/50 border-gray-700 p-6">
-              <h3 className="text-xl font-semibold mb-4">UI Stats</h3>
-              <div className="space-y-4">
-                <div><div className="flex justify-between mb-2"><span className="text-gray-400">Active Users</span><span className="font-bold">247</span></div></div>
-                <div><div className="flex justify-between mb-2"><span className="text-gray-400">Workflows Created</span><span className="font-bold">1,842</span></div></div>
-                <div><div className="flex justify-between mb-2"><span className="text-gray-400">User Satisfaction</span><span className="font-bold text-green-400">94%</span></div></div>
-              </div>
-            </Card>
+            <div className="bg-gray-800/50 border border-gray-700 rounded-xl p-6">
+              <h3 className="text-xl font-semibold mb-2">Metrics</h3>
+              <p className="text-gray-400">
+                None. This agent produces no output, so there is nothing to measure. The
+                numbers that used to sit here were hardcoded in this file.
+              </p>
+            </div>
           </div>
         </div>
         <div className="mt-16 text-center">
-          <div className="inline-flex items-center gap-3 bg-green-900/20 border border-green-500/30 px-8 py-4 rounded-full">
-            <div className="w-3 h-3 bg-green-500 rounded-full animate-pulse" />
-            <span className="text-green-400 font-semibold text-lg">Agent 10: Operational & Managing</span>
+          <div className="inline-flex items-center gap-3 bg-gray-800/60 border border-gray-600 px-8 py-4 rounded-full">
+            <div className="w-3 h-3 bg-gray-500 rounded-full" />
+            <span className="text-gray-300 font-semibold text-lg">Agent 10: Not implemented</span>
           </div>
         </div>
       </div>

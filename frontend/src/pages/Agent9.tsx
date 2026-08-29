@@ -1,7 +1,7 @@
 import { motion } from 'framer-motion';
 import { useNavigate } from 'react-router-dom';
 import { Lock, ArrowLeft } from 'lucide-react';
-import { Card } from '../components/ui/card';
+import { NotShipped } from '../components/ui/NotShipped';
 
 export const Agent9 = () => {
   const navigate = useNavigate();
@@ -22,6 +22,7 @@ export const Agent9 = () => {
         </div>
       </div>
       <div className="max-w-7xl mx-auto px-6 py-16">
+        <NotShipped kind="removed" reason="Agent 9 was deleted in the rescue. It returned an invented Cardano transaction hash together with a working-looking cardanoscan URL; nothing was ever anchored to any chain. Tamper-evidence comes from the SHA-256 snapshot chain instead." />
         <div className="mb-12 p-8 bg-gradient-to-r from-orange-900/30 to-red-900/30 border border-orange-500/30 rounded-2xl">
           <h2 className="text-2xl font-bold mb-4 text-orange-400">🌍 Global Novelty</h2>
           <p className="text-gray-300 text-lg leading-relaxed mb-4">
@@ -51,20 +52,19 @@ export const Agent9 = () => {
             </ul>
           </div>
           <div className="space-y-6">
-            <Card className="bg-gray-800/50 border-gray-700 p-6">
-              <h3 className="text-xl font-semibold mb-4">Blockchain Stats</h3>
-              <div className="space-y-4">
-                <div><div className="flex justify-between mb-2"><span className="text-gray-400">Transactions Anchored</span><span className="font-bold">1,247</span></div></div>
-                <div><div className="flex justify-between mb-2"><span className="text-gray-400">Merkle Roots Stored</span><span className="font-bold">342</span></div></div>
-                <div><div className="flex justify-between mb-2"><span className="text-gray-400">Verification Success</span><span className="font-bold text-green-400">100%</span></div></div>
-              </div>
-            </Card>
+            <div className="bg-gray-800/50 border border-gray-700 rounded-xl p-6">
+              <h3 className="text-xl font-semibold mb-2">Metrics</h3>
+              <p className="text-gray-400">
+                None. This agent produces no output, so there is nothing to measure. The
+                numbers that used to sit here were hardcoded in this file.
+              </p>
+            </div>
           </div>
         </div>
         <div className="mt-16 text-center">
-          <div className="inline-flex items-center gap-3 bg-green-900/20 border border-green-500/30 px-8 py-4 rounded-full">
-            <div className="w-3 h-3 bg-green-500 rounded-full animate-pulse" />
-            <span className="text-green-400 font-semibold text-lg">Agent 9: Operational & Anchoring</span>
+          <div className="inline-flex items-center gap-3 bg-gray-800/60 border border-gray-600 px-8 py-4 rounded-full">
+            <div className="w-3 h-3 bg-gray-500 rounded-full" />
+            <span className="text-gray-300 font-semibold text-lg">Agent 9: Removed</span>
           </div>
         </div>
       </div>
