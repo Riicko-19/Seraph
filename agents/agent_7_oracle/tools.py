@@ -5,7 +5,7 @@ Tools for external data source integration.
 
 import requests
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, List, Optional
 
 
@@ -50,7 +50,7 @@ def fetch_ofac_sanctions() -> Dict:
             }
         ],
         "total_records": 2,
-        "updated_at": datetime.utcnow().isoformat() + "Z"
+        "updated_at": datetime.now(timezone.utc).isoformat()
     }
     
     print(f"[ORACLE] OFAC: Fetched {demo_sanctions['total_records']} sanctions")
@@ -89,7 +89,7 @@ def fetch_fatf_lists() -> Dict:
             "Country C",
             "Country D"
         ],
-        "updated_at": datetime.utcnow().isoformat() + "Z"
+        "updated_at": datetime.now(timezone.utc).isoformat()
     }
     
     print(f"[ORACLE] FATF: {len(demo_fatf['high_risk'])} high-risk, "
@@ -135,7 +135,7 @@ def fetch_crypto_regulations() -> Dict:
                 "impact": "MEDIUM"
             }
         ],
-        "updated_at": datetime.utcnow().isoformat() + "Z"
+        "updated_at": datetime.now(timezone.utc).isoformat()
     }
     
     print(f"[ORACLE] Crypto: Fetched {len(demo_crypto['updates'])} regulatory updates")
@@ -164,7 +164,7 @@ def subscribe_external_feed(feed_url: str, feed_type: str = "RSS") -> Dict:
         "feed_type": feed_type,
         "status": "active",
         "poll_interval": "6h",
-        "subscribed_at": datetime.utcnow().isoformat() + "Z"
+        "subscribed_at": datetime.now(timezone.utc).isoformat()
     }
     
     print(f"[ORACLE] Subscription active (poll every {subscription['poll_interval']})")
@@ -241,17 +241,17 @@ def merge_with_snapshots(external_data: Dict, agent1_snapshots: List[Dict]) -> D
         "total_sources": len(agent1_snapshots) + 1,
         "snapshots": agent1_snapshots.copy(),
         "external_data": external_data,
-        "merged_at": datetime.utcnow().isoformat() + "Z"
+        "merged_at": datetime.now(timezone.utc).isoformat()
     }
     
     # Add external data as additional snapshot
     external_snapshot = {
         "source": external_data.get("source", "External Oracle"),
-        "snapshot_id": f"ORACLE-{datetime.utcnow().strftime('%Y%m%d%H%M%S')}",
+        "snapshot_id": f"ORACLE-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}",
         "content_hash": "external_data_hash",
         "data": external_data,
         "type": "oracle",
-        "fetched_at": datetime.utcnow().isoformat() + "Z"
+        "fetched_at": datetime.now(timezone.utc).isoformat()
     }
     
     merged["snapshots"].append(external_snapshot)
@@ -278,7 +278,7 @@ def trigger_pipeline_update(oracle_data: Dict) -> Dict:
         "event_type": "ORACLE_UPDATE",
         "source": oracle_data.get("source", "Oracle"),
         "data": oracle_data,
-        "timestamp": datetime.utcnow().isoformat() + "Z",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
         "priority": "HIGH"
     }
     
@@ -287,8 +287,8 @@ def trigger_pipeline_update(oracle_data: Dict) -> Dict:
     
     return {
         "success": True,
-        "event_id": f"evt_{datetime.utcnow().strftime('%Y%m%d%H%M%S')}",
-        "published_at": datetime.utcnow().isoformat() + "Z"
+        "event_id": f"evt_{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}",
+        "published_at": datetime.now(timezone.utc).isoformat()
     }
 
 
@@ -310,7 +310,7 @@ def schedule_oracle_fetch(sources: List[str], interval: str = "6h") -> Dict:
         "interval": interval,
         "next_fetch": "2024-11-29T18:00:00Z",  # Next scheduled time
         "status": "active",
-        "scheduled_at": datetime.utcnow().isoformat() + "Z"
+        "scheduled_at": datetime.now(timezone.utc).isoformat()
     }
     
     for source in sources:
@@ -335,7 +335,7 @@ def get_oracle_statistics() -> Dict:
         "ofac_fetches": 50,
         "fatf_fetches": 30,
         "crypto_fetches": 70,
-        "last_fetch": datetime.utcnow().isoformat() + "Z",
+        "last_fetch": datetime.now(timezone.utc).isoformat(),
         "success_rate": 0.97,
         "avg_response_time_ms": 450
     }

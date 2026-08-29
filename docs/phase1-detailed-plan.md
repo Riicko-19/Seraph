@@ -1,3 +1,7 @@
+> **Status: plan, not a completion record.** Written before implementation.
+> Agent 1 was built; IPFS and Redis storage remain optional and unwired.
+> See the status table in the root `README.md`.
+
 # Phase 1: Detailed Implementation Plan
 ## Discovery & Ingestion Agent + Project Foundation
 

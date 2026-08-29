@@ -7,7 +7,7 @@ All agents publish and subscribe to events via this centralized bus.
 import json
 import logging
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
 
 import redis
@@ -179,7 +179,7 @@ class EventBus:
             "original_msg_id": msg_id,
             "error": str(error),
             "data": msg_data['data'],
-            "failed_at": datetime.utcnow().isoformat(),
+            "failed_at": datetime.now(timezone.utc).isoformat(),
         }
         self.redis_client.xadd(self.dlq_stream, dlq_data)
         logger.warning(f"Message {msg_id} sent to DLQ")

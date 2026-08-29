@@ -40,8 +40,13 @@ real_time_verification.log
 
 # Database
 *.db
+*.db-wal
+*.db-shm
 *.sqlite
 *.sqlite3
+
+# Local content blobs (replaces IPFS; addressed by sha256)
+blobs/
 
 # Neo4j
 neo4j/

@@ -5,7 +5,7 @@ Tools for Neo4j graph database operations.
 
 import hashlib
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, List, Optional
 
 
@@ -104,7 +104,7 @@ def create_obligation_node(obligation: Dict) -> str:
         "severity": obligation.get("severity", ""),
         "confidence": obligation.get("confidence", 0),
         "deadline": obligation.get("deadline", "not specified"),
-        "created_at": datetime.utcnow().isoformat() + "Z"
+        "created_at": datetime.now(timezone.utc).isoformat()
     }
     
     node_id = graph.create_node(["Obligation"], properties)
@@ -133,7 +133,7 @@ def create_entity_node(entity_name: str, entity_type: str, jurisdiction: str = "
         "name": entity_name,
         "type": entity_type,
         "jurisdiction": jurisdiction,
-        "created_at": datetime.utcnow().isoformat() + "Z"
+        "created_at": datetime.now(timezone.utc).isoformat()
     }
     
     node_id = graph.create_node(["Entity"], properties)
@@ -161,7 +161,7 @@ def create_policy_node(policy_name: str, version: str, owner: str) -> str:
         "name": policy_name,
         "version": version,
         "owner": owner,
-        "created_at": datetime.utcnow().isoformat() + "Z"
+        "created_at": datetime.now(timezone.utc).isoformat()
     }
     
     node_id = graph.create_node(["Policy"], properties)
@@ -189,7 +189,7 @@ def create_source_node(source: Dict) -> str:
         "url": source.get("url", ""),
         "authority": source.get("authority", ""),
         "jurisdiction": source.get("jurisdiction", ""),
-        "created_at": datetime.utcnow().isoformat() + "Z"
+        "created_at": datetime.now(timezone.utc).isoformat()
     }
     
     node_id = graph.create_node(["Source"], properties)
@@ -214,7 +214,7 @@ def link_obligation_to_policy(obligation_id: str, policy_id: str, mapping_type: 
         obligation_id,
         policy_id,
         "MAPPED_TO",
-        {"mapping_type": mapping_type, "created_at": datetime.utcnow().isoformat() + "Z"}
+        {"mapping_type": mapping_type, "created_at": datetime.now(timezone.utc).isoformat()}
     )
     
     print(f"[KG] Linked: {obligation_id} -[MAPPED_TO]-> {policy_id}")
@@ -234,7 +234,7 @@ def link_obligation_to_entity(obligation_id: str, entity_id: str) -> None:
         obligation_id,
         entity_id,
         "AFFECTS",
-        {"created_at": datetime.utcnow().isoformat() + "Z"}
+        {"created_at": datetime.now(timezone.utc).isoformat()}
     )
     
     print(f"[KG] Linked: {obligation_id} -[AFFECTS]-> {entity_id}")
@@ -254,7 +254,7 @@ def link_obligation_to_source(obligation_id: str, source_id: str) -> None:
         obligation_id,
         source_id,
         "FROM",
-        {"created_at": datetime.utcnow().isoformat() + "Z"}
+        {"created_at": datetime.now(timezone.utc).isoformat()}
     )
     
     print(f"[KG] Linked: {obligation_id} -[FROM]-> {source_id}")

@@ -1,0 +1,714 @@
+"""
+The durable store. SQLite, SQLAlchemy 2.0, seven tables.
+
+Load is 18 sources every 6 hours -- 72 events a day. SQLite in WAL mode
+handles that with room to spare, and it does it without a daemon to keep
+running, a port to secure, or a second thing to be down at 3am.
+
+Two design points carry weight:
+
+  * `UNIQUE(source_id, sha256)` on `snapshots`. Re-running the ingest stage
+    for a source whose content has not changed is an insert-or-ignore, not a
+    duplicate row -- and therefore not a duplicate obligation downstream.
+    Idempotency is a schema property here, not something every retry path has
+    to remember to implement.
+
+  * `PRAGMA synchronous=FULL`. WAL's default (`NORMAL`) can lose the tail of
+    the log on power loss. For a ledger that claims "resuming a crashed run
+    equals continuing it", losing the last few committed work items is the one
+    failure that makes the claim false.
+
+`last_snapshot()` is what replaces Agent 1's in-memory `last_hashes` dict.
+That dict meant every process restart re-reported every source as new.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable, Iterator, MutableMapping, Optional
+
+import yaml
+from pydantic import ValidationError
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    TypeDecorator,
+    UniqueConstraint,
+    create_engine,
+    event,
+    select,
+)
+from sqlalchemy.engine import Engine
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
+
+from seraphs.models import (
+    BreakerState,
+    Snapshot,
+    SourceSpec,
+    Stage,
+    WorkState,
+    now_utc,
+)
+
+DEFAULT_DB_PATH = "seraphs.db"
+DEFAULT_BLOB_DIR = "blobs"
+
+
+# =============================================================================
+# UTC-aware datetime column
+# =============================================================================
+
+class UtcDateTime(TypeDecorator):
+    """Store aware UTC, read back aware UTC.
+
+    SQLite has no timezone type, so a plain `DateTime` column round-trips an
+    aware datetime into a NAIVE one. Comparing that against `now_utc()` raises
+    `TypeError: can't compare offset-naive and offset-aware datetimes` -- at
+    lease-expiry check time, i.e. only under load. Fix it once, in the column.
+    """
+    impl = DateTime
+    cache_ok = True
+
+    def process_bind_param(self, value: Optional[datetime], dialect) -> Optional[datetime]:
+        if value is None:
+            return None
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+
+    def process_result_value(self, value: Optional[datetime], dialect) -> Optional[datetime]:
+        if value is None:
+            return None
+        return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+# =============================================================================
+# Tables
+# =============================================================================
+
+class Run(Base):
+    """One scheduled execution of the pipeline."""
+    __tablename__ = "runs"
+
+    run_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    started_at: Mapped[datetime] = mapped_column(UtcDateTime, default=now_utc, nullable=False)
+    finished_at: Mapped[Optional[datetime]] = mapped_column(UtcDateTime)
+    outcome: Mapped[Optional[str]] = mapped_column(String(32))
+    notes: Mapped[Optional[str]] = mapped_column(Text)
+    # Share of extracted obligations whose quote was NOT in the source. This is
+    # the extraction layer's error rate; if it drifts up, the model or the
+    # prompt regressed. NULL means the run extracted nothing to measure.
+    fabrication_rate: Mapped[Optional[float]] = mapped_column(Float)
+
+
+class Source(Base):
+    """Runtime replacement for config/sources.yaml."""
+    __tablename__ = "sources"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    url: Mapped[str] = mapped_column(Text, nullable=False)
+    type: Mapped[str] = mapped_column(String(16), nullable=False, default="html")
+    priority: Mapped[str] = mapped_column(String(16), nullable=False, default="medium")
+    schedule: Mapped[Optional[str]] = mapped_column(String(64))
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+
+    breaker_state: Mapped[str] = mapped_column(
+        String(16), nullable=False, default=BreakerState.CLOSED.value
+    )
+    consecutive_failures: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_fetch_at: Mapped[Optional[datetime]] = mapped_column(UtcDateTime)
+    last_error: Mapped[Optional[str]] = mapped_column(Text)
+
+
+class SnapshotRow(Base):
+    """Fetched content plus its hash. The UNIQUE constraint is load-bearing."""
+    __tablename__ = "snapshots"
+    __table_args__ = (
+        UniqueConstraint("source_id", "sha256", name="uq_snapshots_source_sha256"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    snapshot_id: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
+    source_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("sources.id"), nullable=False, index=True
+    )
+    source_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    url: Mapped[str] = mapped_column(Text, nullable=False)
+    type: Mapped[str] = mapped_column(String(16), nullable=False)
+
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    content_type: Mapped[str] = mapped_column(String(128), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    blob_path: Mapped[Optional[str]] = mapped_column(Text)
+
+    previous_hash: Mapped[Optional[str]] = mapped_column(String(64))
+    fetched_at: Mapped[datetime] = mapped_column(UtcDateTime, default=now_utc, nullable=False)
+    meta_json: Mapped[Optional[str]] = mapped_column(Text)
+
+    def to_model(self) -> Snapshot:
+        return Snapshot(
+            snapshot_id=self.snapshot_id,
+            source_id=self.source_id,
+            source=self.source_name,
+            url=self.url,
+            type=self.type,  # type: ignore[arg-type]
+            fetched_at=self.fetched_at,
+            sha256=self.sha256,
+            text=self.text,
+            content_type=self.content_type,
+            size_bytes=self.size_bytes,
+            blob_path=self.blob_path,
+            previous_hash=self.previous_hash,
+            meta=json.loads(self.meta_json) if self.meta_json else {},
+        )
+
+    @classmethod
+    def from_model(cls, s: Snapshot) -> "SnapshotRow":
+        return cls(
+            snapshot_id=s.snapshot_id,
+            source_id=s.source_id,
+            source_name=s.source,
+            url=s.url,
+            type=s.type,
+            sha256=s.sha256,
+            text=s.text,
+            content_type=s.content_type,
+            size_bytes=s.size_bytes,
+            blob_path=s.blob_path,
+            previous_hash=s.previous_hash,
+            fetched_at=s.fetched_at,
+            meta_json=json.dumps(s.meta, default=str) if s.meta else None,
+        )
+
+
+class WorkItem(Base):
+    """The job ledger. One row per (stage, unit of work)."""
+    __tablename__ = "work_items"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    run_id: Mapped[Optional[str]] = mapped_column(String(64), ForeignKey("runs.run_id"), index=True)
+    stage: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    source_id: Mapped[Optional[str]] = mapped_column(String(64), ForeignKey("sources.id"))
+    snapshot_id: Mapped[Optional[str]] = mapped_column(String(128))
+
+    state: Mapped[str] = mapped_column(
+        String(16), nullable=False, default=WorkState.PENDING.value, index=True
+    )
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    next_attempt_at: Mapped[Optional[datetime]] = mapped_column(UtcDateTime, index=True)
+    lease_expires_at: Mapped[Optional[datetime]] = mapped_column(UtcDateTime)
+    last_error: Mapped[Optional[str]] = mapped_column(Text)
+
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, default=now_utc, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        UtcDateTime, default=now_utc, onupdate=now_utc, nullable=False
+    )
+
+
+class ObligationRow(Base):
+    """Extraction output."""
+    __tablename__ = "obligations"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    snapshot_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    summary: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    obligation_type: Mapped[str] = mapped_column(String(32), nullable=False, default="other")
+    evidence_ref: Mapped[str] = mapped_column(Text, nullable=False)
+    confidence: Mapped[float] = mapped_column(Float, nullable=False)
+    produced_by: Mapped[str] = mapped_column(String(128), nullable=False)
+    degraded: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    deadline: Mapped[Optional[str]] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, default=now_utc, nullable=False)
+
+
+class LLMCacheRow(Base):
+    """Response cache, keyed on the sha256 LLMClient already computes."""
+    __tablename__ = "llm_cache"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, default=now_utc, nullable=False)
+
+
+class DeadLetter(Base):
+    """Terminal failures. Kept whole so a fixed bug can be replayed against them."""
+    __tablename__ = "dead_letters"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    run_id: Mapped[Optional[str]] = mapped_column(String(64))
+    work_item_id: Mapped[Optional[int]] = mapped_column(Integer)
+    stage: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    error: Mapped[str] = mapped_column(Text, nullable=False)
+    traceback: Mapped[Optional[str]] = mapped_column(Text)
+    payload_ref: Mapped[Optional[str]] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, default=now_utc, nullable=False)
+
+
+# =============================================================================
+# Engine
+# =============================================================================
+
+def make_engine(db_path: str = DEFAULT_DB_PATH, *, echo: bool = False) -> Engine:
+    """SQLite engine with WAL and synchronous=FULL."""
+    engine = create_engine(f"sqlite:///{db_path}", echo=echo, future=True)
+
+    @event.listens_for(engine, "connect")
+    def _pragmas(dbapi_conn, _record):  # pragma: no cover - trivial
+        cur = dbapi_conn.cursor()
+        cur.execute("PRAGMA journal_mode=WAL")
+        cur.execute("PRAGMA synchronous=FULL")
+        cur.execute("PRAGMA foreign_keys=ON")
+        cur.close()
+
+    return engine
+
+
+# =============================================================================
+# LLM cache -- a MutableMapping[str, str] backed by `llm_cache`
+# =============================================================================
+
+class SqlLLMCache(MutableMapping[str, str]):
+    """`LLMClient.cache` accepts any MutableMapping[str, str]; this is one.
+
+    Implemented against the existing interface rather than by changing
+    `seraphs/llm.py`, which is built and tested.
+    """
+
+    def __init__(self, session_factory: sessionmaker[Session]):
+        self._sf = session_factory
+
+    def __getitem__(self, key: str) -> str:
+        with self._sf() as s:
+            row = s.get(LLMCacheRow, key)
+            if row is None:
+                raise KeyError(key)
+            return row.value
+
+    def __setitem__(self, key: str, value: str) -> None:
+        with self._sf() as s:
+            row = s.get(LLMCacheRow, key)
+            if row is None:
+                s.add(LLMCacheRow(key=key, value=value))
+            else:
+                row.value = value
+            s.commit()
+
+    def __delitem__(self, key: str) -> None:
+        with self._sf() as s:
+            row = s.get(LLMCacheRow, key)
+            if row is None:
+                raise KeyError(key)
+            s.delete(row)
+            s.commit()
+
+    def __contains__(self, key: object) -> bool:
+        # LLMClient does `if key in self.cache` before `self.cache[key]`;
+        # the MutableMapping default would raise-and-catch on every miss.
+        if not isinstance(key, str):
+            return False
+        with self._sf() as s:
+            return s.get(LLMCacheRow, key) is not None
+
+    def __iter__(self) -> Iterator[str]:
+        with self._sf() as s:
+            return iter(list(s.scalars(select(LLMCacheRow.key))))
+
+    def __len__(self) -> int:
+        with self._sf() as s:
+            return len(list(s.scalars(select(LLMCacheRow.key))))
+
+
+# =============================================================================
+# Seeding
+# =============================================================================
+
+class SeedReport:
+    """What seeding actually did. Rejections are RETURNED, never swallowed --
+    config/sources.yaml has entries that lost fields in a bad merge, and a
+    seeder that silently skipped them would hide that."""
+
+    def __init__(self) -> None:
+        self.inserted: list[str] = []
+        self.updated: list[str] = []
+        self.rejected: list[tuple[str, str]] = []
+
+    @property
+    def ok(self) -> bool:
+        return not self.rejected
+
+    def __repr__(self) -> str:
+        return (
+            f"SeedReport(inserted={len(self.inserted)}, updated={len(self.updated)}, "
+            f"rejected={len(self.rejected)})"
+        )
+
+
+def parse_sources_yaml(path: str = "config/sources.yaml") -> tuple[list[SourceSpec], list[tuple[str, str]]]:
+    """Validate every entry. Returns (specs, rejections)."""
+    raw = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    specs: list[SourceSpec] = []
+    rejected: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    for i, entry in enumerate(raw.get("sources") or []):
+        ident = (entry or {}).get("id") or f"<entry {i}>"
+        try:
+            spec = SourceSpec.model_validate(entry)
+        except ValidationError as exc:
+            rejected.append((ident, "; ".join(e["msg"] for e in exc.errors())))
+            continue
+        if spec.id in seen:
+            rejected.append((spec.id, "duplicate id"))
+            continue
+        seen.add(spec.id)
+        specs.append(spec)
+
+    return specs, rejected
+
+
+# =============================================================================
+# Store
+# =============================================================================
+
+class Store:
+    """Everything the stages need from the database, behind one object."""
+
+    def __init__(
+        self,
+        db_path: str | None = None,
+        *,
+        blob_dir: str | Path = DEFAULT_BLOB_DIR,
+        create: bool = True,
+    ):
+        # `SERAPHS_DB` already redirects Alembic (see migrations/env.py); it has
+        # to redirect the application too, or `alembic upgrade head` and the
+        # code it migrates for point at different files.
+        self.db_path = db_path or os.getenv("SERAPHS_DB", DEFAULT_DB_PATH)
+        self.blob_dir = Path(blob_dir)
+        self.engine = make_engine(self.db_path)
+        self.session_factory = sessionmaker(bind=self.engine, future=True)
+        if create:
+            Base.metadata.create_all(self.engine)
+            self._stamp_head()
+
+    def _stamp_head(self) -> None:
+        """Record the current head in `alembic_version`.
+
+        `create_all()` builds the schema without telling Alembic, so a later
+        `alembic upgrade head` on the same file would try to re-create tables
+        that already exist. Stamping keeps the two paths from disagreeing.
+        Best-effort: a missing migrations/ directory is not a reason to refuse
+        to open the database.
+        """
+        try:
+            from alembic.config import Config
+            from alembic.runtime.migration import MigrationContext
+            from alembic.script import ScriptDirectory
+
+            ini = Path(__file__).resolve().parents[1] / "alembic.ini"
+            if not ini.exists():
+                return
+            head = ScriptDirectory.from_config(Config(str(ini))).get_current_head()
+            if head is None:
+                return
+            with self.engine.begin() as conn:
+                ctx = MigrationContext.configure(conn)
+                if ctx.get_current_revision() is None:
+                    ctx.stamp(ScriptDirectory.from_config(Config(str(ini))), "head")
+        except Exception:  # pragma: no cover - stamping is a convenience
+            pass
+
+    # -- plumbing ----------------------------------------------------------
+
+    @contextmanager
+    def session(self) -> Iterator[Session]:
+        s = self.session_factory()
+        try:
+            yield s
+            s.commit()
+        except Exception:
+            s.rollback()
+            raise
+        finally:
+            s.close()
+
+    def llm_cache(self) -> SqlLLMCache:
+        return SqlLLMCache(self.session_factory)
+
+    def close(self) -> None:
+        self.engine.dispose()
+
+    # -- sources -----------------------------------------------------------
+
+    def seed_sources(self, specs: Iterable[SourceSpec]) -> SeedReport:
+        report = SeedReport()
+        with self.session() as s:
+            for spec in specs:
+                row = s.get(Source, spec.id)
+                if row is None:
+                    s.add(Source(
+                        id=spec.id, name=spec.name, url=spec.url, type=spec.type,
+                        priority=spec.priority, schedule=spec.schedule, enabled=spec.enabled,
+                    ))
+                    report.inserted.append(spec.id)
+                else:
+                    row.name, row.url, row.type = spec.name, spec.url, spec.type
+                    row.priority, row.schedule, row.enabled = spec.priority, spec.schedule, spec.enabled
+                    report.updated.append(spec.id)
+        return report
+
+    def seed_sources_from_yaml(self, path: str = "config/sources.yaml") -> SeedReport:
+        specs, rejected = parse_sources_yaml(path)
+        report = self.seed_sources(specs)
+        report.rejected.extend(rejected)
+        return report
+
+    def sources(self, *, enabled_only: bool = True) -> list[SourceSpec]:
+        with self.session() as s:
+            q = select(Source)
+            if enabled_only:
+                q = q.where(Source.enabled.is_(True))
+            return [
+                SourceSpec(
+                    id=r.id, name=r.name, url=r.url, type=r.type,  # type: ignore[arg-type]
+                    priority=r.priority, schedule=r.schedule, enabled=r.enabled,  # type: ignore[arg-type]
+                )
+                for r in s.scalars(q)
+            ]
+
+    def record_fetch_outcome(self, source_id: str, *, ok: bool, error: str | None = None) -> None:
+        """Circuit-breaker bookkeeping. Phase 3 reads `breaker_state`."""
+        with self.session() as s:
+            row = s.get(Source, source_id)
+            if row is None:
+                return
+            row.last_fetch_at = now_utc()
+            if ok:
+                row.consecutive_failures = 0
+                row.breaker_state = BreakerState.CLOSED.value
+                row.last_error = None
+            else:
+                row.consecutive_failures += 1
+                row.last_error = error
+                if row.consecutive_failures >= 3:
+                    row.breaker_state = BreakerState.OPEN.value
+
+    # -- snapshots ---------------------------------------------------------
+
+    def last_snapshot(self, source_id: str) -> Optional[Snapshot]:
+        """Most recent snapshot for a source. This is Agent 1's `last_hashes`,
+        made durable -- which is what stops every restart re-reporting every
+        source as new."""
+        with self.session() as s:
+            row = s.scalars(
+                select(SnapshotRow)
+                .where(SnapshotRow.source_id == source_id)
+                .order_by(SnapshotRow.fetched_at.desc(), SnapshotRow.id.desc())
+                .limit(1)
+            ).first()
+            return row.to_model() if row else None
+
+    def last_hash(self, source_id: str) -> Optional[str]:
+        snap = self.last_snapshot(source_id)
+        return snap.sha256 if snap else None
+
+    def save_snapshot(self, snap: Snapshot, raw: bytes | None = None) -> bool:
+        """Persist a snapshot and its raw bytes. Returns False when
+        `UNIQUE(source_id, sha256)` says we already have this exact content --
+        which makes re-running the ingest stage safe rather than duplicative.
+        """
+        with self.session() as s:
+            existing = s.scalars(
+                select(SnapshotRow).where(
+                    SnapshotRow.source_id == snap.source_id,
+                    SnapshotRow.sha256 == snap.sha256,
+                )
+            ).first()
+            if existing is not None:
+                return False
+            if raw is not None:
+                snap = snap.model_copy(update={"blob_path": str(self.write_blob(snap.sha256, raw))})
+            s.add(SnapshotRow.from_model(snap))
+        return True
+
+    def snapshot_by_hash(self, source_id: str, sha256: str) -> Optional[Snapshot]:
+        """Exactly one row can match, by UNIQUE(source_id, sha256)."""
+        with self.session() as s:
+            row = s.scalars(
+                select(SnapshotRow).where(
+                    SnapshotRow.source_id == source_id,
+                    SnapshotRow.sha256 == sha256,
+                )
+            ).first()
+            return row.to_model() if row else None
+
+    def snapshot(self, snapshot_id: str) -> Optional[Snapshot]:
+        with self.session() as s:
+            row = s.scalars(
+                select(SnapshotRow).where(SnapshotRow.snapshot_id == snapshot_id)
+            ).first()
+            return row.to_model() if row else None
+
+    # -- blobs -------------------------------------------------------------
+
+    def write_blob(self, sha256: str, raw: bytes) -> Path:
+        """Local content-addressed blob. Replaces the IPFS put: the SHA-256
+        chain already provides tamper-evidence, and IPFS added a daemon
+        dependency for addressing we compute ourselves."""
+        if hashlib.sha256(raw).hexdigest() != sha256:
+            raise ValueError("blob does not match its declared sha256")
+        self.blob_dir.mkdir(parents=True, exist_ok=True)
+        path = self.blob_dir / sha256
+        if not path.exists():
+            path.write_bytes(raw)
+        return path
+
+    def read_blob(self, sha256: str) -> bytes:
+        return (self.blob_dir / sha256).read_bytes()
+
+    # -- ledger ------------------------------------------------------------
+
+    def start_run(self, run_id: str) -> None:
+        """Idempotent: resuming a crashed run reuses its row rather than
+        colliding with the primary key."""
+        with self.session() as s:
+            if s.get(Run, run_id) is None:
+                s.add(Run(run_id=run_id, started_at=now_utc()))
+
+    def finish_run(
+        self,
+        run_id: str,
+        outcome: str,
+        notes: str | None = None,
+        *,
+        fabrication_rate: float | None = None,
+    ) -> None:
+        with self.session() as s:
+            row = s.get(Run, run_id)
+            if row is not None:
+                row.finished_at, row.outcome, row.notes = now_utc(), outcome, notes
+                row.fabrication_rate = fabrication_rate
+
+    def checkpoint(
+        self,
+        stage: Stage,
+        state: WorkState,
+        *,
+        run_id: str,
+        source_id: str,
+        snapshot_id: str | None = None,
+        error: str | None = None,
+    ) -> None:
+        """Record the outcome of one (run, source, stage) in the ledger.
+
+        Upsert rather than insert: resuming a run reuses the row, so `attempts`
+        counts real attempts instead of accumulating one row per retry. This is
+        the checkpoint `run_pipeline()` writes after every stage -- a crash
+        resumes at the first stage that is not DONE.
+        """
+        with self.session() as s:
+            row = s.scalars(
+                select(WorkItem).where(
+                    WorkItem.run_id == run_id,
+                    WorkItem.source_id == source_id,
+                    WorkItem.stage == stage.value,
+                )
+            ).first()
+            if row is None:
+                # `attempts=0` explicitly: column defaults are applied at flush,
+                # so a freshly constructed row has None there until then.
+                row = WorkItem(run_id=run_id, source_id=source_id, stage=stage.value, attempts=0)
+                s.add(row)
+            row.state = state.value
+            row.attempts += 1
+            row.last_error = error
+            if snapshot_id is not None:
+                row.snapshot_id = snapshot_id
+
+    def stage_state(
+        self, run_id: str, source_id: str, stage: Stage
+    ) -> tuple[Optional[str], Optional[str]]:
+        """`(state, snapshot_id)` for one ledger row; `(None, None)` if it never ran."""
+        with self.session() as s:
+            row = s.scalars(
+                select(WorkItem).where(
+                    WorkItem.run_id == run_id,
+                    WorkItem.source_id == source_id,
+                    WorkItem.stage == stage.value,
+                )
+            ).first()
+            return (row.state, row.snapshot_id) if row else (None, None)
+
+    def enqueue(
+        self,
+        stage: Stage,
+        *,
+        run_id: str | None = None,
+        source_id: str | None = None,
+        snapshot_id: str | None = None,
+    ) -> int:
+        with self.session() as s:
+            item = WorkItem(
+                run_id=run_id, stage=stage.value, source_id=source_id,
+                snapshot_id=snapshot_id, state=WorkState.PENDING.value,
+                next_attempt_at=now_utc(),
+            )
+            s.add(item)
+            s.flush()
+            return item.id
+
+    def dead_letter(
+        self,
+        stage: Stage,
+        error: str,
+        *,
+        traceback: str | None = None,
+        run_id: str | None = None,
+        work_item_id: int | None = None,
+        payload_ref: str | None = None,
+    ) -> None:
+        with self.session() as s:
+            s.add(DeadLetter(
+                run_id=run_id, work_item_id=work_item_id, stage=stage.value,
+                error=error, traceback=traceback, payload_ref=payload_ref,
+            ))
+
+    def save_obligations(self, records: Iterable[Any]) -> int:
+        """Persist ObligationRecord models."""
+        n = 0
+        with self.session() as s:
+            for r in records:
+                s.add(ObligationRow(
+                    snapshot_id=r.snapshot_id, text=r.text, summary=r.summary,
+                    obligation_type=r.obligation_type, evidence_ref=r.evidence_ref,
+                    confidence=r.confidence, produced_by=r.produced_by,
+                    degraded=r.degraded, deadline=r.deadline,
+                ))
+                n += 1
+        return n
+
+
+__all__ = [
+    "Base", "Store", "SeedReport", "SqlLLMCache", "UtcDateTime",
+    "Run", "Source", "SnapshotRow", "WorkItem", "ObligationRow",
+    "LLMCacheRow", "DeadLetter",
+    "make_engine", "parse_sources_yaml",
+    "DEFAULT_DB_PATH", "DEFAULT_BLOB_DIR",
+]

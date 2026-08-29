@@ -4,7 +4,7 @@ Tools for auto-generating remediation plans.
 """
 
 import json
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List
 
 
@@ -299,7 +299,7 @@ def generate_training_plan(obligation: Dict, affected_roles: List[str]) -> Dict:
         ],
         "total_training_hours": 2,
         "estimated_cost_per_person": 150,
-        "completion_deadline": (datetime.utcnow() + timedelta(days=21)).strftime("%Y-%m-%d")
+        "completion_deadline": (datetime.now(timezone.utc) + timedelta(days=21)).strftime("%Y-%m-%d")
     }
     
     print(f"[REMEDIATION] Training: {training_plan['total_training_hours']}h per person")
@@ -378,7 +378,7 @@ def validate_remediation(gap_id: str, implementation_evidence: Dict) -> Dict:
         "evidence_provided": True,
         "compliance_achieved": True,
         "verified_by": "Compliance Officer",
-        "verified_at": datetime.utcnow().isoformat() + "Z"
+        "verified_at": datetime.now(timezone.utc).isoformat()
     }
     
     print(f"[REMEDIATION] Validation: {validation['status']}")

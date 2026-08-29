@@ -1,33 +1,107 @@
-# Seraphs - Multi-Agent Compliance Intelligence System 
+# Seraphs — Regulatory Compliance Monitoring
 
-**Revolutionary AI-powered regulatory compliance monitoring system with 12 cooperating agents**
+Seraphs fetches regulatory publications, hashes them for tamper-evidence, and
+detects what changed between versions. Longer term it is meant to extract legal
+obligations and produce compliance action plans.
 
-Seraphs 2.0 is a distributed, multi-agent system that automatically monitors global regulatory changes, verifies authenticity, detects obligations, and generates compliance action plans with 95%+ accuracy.
+## Honest status
 
+This repository is mid-rescue. Read this before judging the code by its
+directory names.
 
-**Built for IBW Hackathon** | **Powered by LangGraph, Anthropic Claude, Cardano & Midnight**
+| Area | State |
+|---|---|
+| `seraphs/` | The system. `pipeline.py` runs ingest → auth → diff → extract with a checkpoint in the ledger after each stage; `llm.py` validates model output against a Pydantic schema and **raises** when every provider fails; `agents.py` holds the three model-backed stages and the evidence check; `db.py`/`models.py` are the store and the contract. |
+| `agents/agent_1_ingestion` | Real. Fetches HTML/PDF/RSS, extracts visible text, SHA-256, links/metadata. |
+| `agents/agent_2_auth` | Real, and deliberately model-free. TLS proof, certificate chain, multi-fetch consensus, Merkle roots. |
+| `agents/agent_3_diff` | Real. Textual diffing between snapshots. The pipeline replaces its line-count severity score with a model judgement, and falls back to it when no model is reachable. |
+| `agents/agent_6_kg`, `agent_7_oracle`, `agent_8_remediation`, `agent_10_ui`, `agent_11_ops` | Not wired into the pipeline. Treat as unverified. |
+| `frontend/` | React/Vite dashboard. Renders against `api_backend.py`, which serves generated numbers, not live pipeline results. |
+| `docs/` | Design documents and phase plans. They describe intent, not shipped behaviour. |
 
+No blockchain anchoring, zero-knowledge proof, Neo4j, or Postgres code is
+wired up, despite references to all four across the docs.
 
+Agents 4, 5, 9 and 12 have been deleted. They built a real prompt and handed it
+to `simulate_llm_call()` / `simulate_maad_llm()`, which MD5-hashed it to seed
+`random` and returned canned JSON; the orchestrator's every stage was
+`await asyncio.sleep(0.1); return {"status": "success"}`; and the Cardano
+anchor returned an invented transaction hash with a working-looking
+cardanoscan URL. `agents/agent_4_legal/prompts.py` is kept — `seraphs/agents.py`
+derives its extraction prompt from it.
 
-----
-How to Set Up and Run Seraphs
+## Requirements
 
-1. Clone the repository and enter the project folder
-git clone <your-repo-url> seraphs
-cd seraphs
+Python 3.11 (see `runtime.txt`). Dependencies are declared once, in
+`requirements.txt`; `pyproject.toml` reads that file.
 
-2. Create and activate a Python virtual environment
-python -m venv venv
-On Windows: venv\Scripts\activate
-On Mac/Linux: source venv/bin/activate
-
-3. Install all required Python dependencies
+```bash
+python -m venv .venv
+.venv\Scripts\activate        # Windows
+source .venv/bin/activate     # macOS / Linux
 pip install -r requirements.txt
+```
 
-4. Start Redis locally so the agents can communicate
-Run redis-server (or start Redis from your installed Redis application).
+If you do not have Python 3.11, [uv](https://docs.astral.sh/uv/) will fetch one
+without touching your system Python:
 
-5. Run the end-to-end demo pipeline
-python run_pipeline_demo.py
+```bash
+uv python install 3.11
+uv venv --seed --python 3.11 .venv
+```
 
-This will execute the full Seraphs 3.0 multi-agent pipeline locally and print each stage (ingestion, authenticity checks, change detection, obligation extraction, verification, and simulated blockchain anchoring) in the terminal.
+## Run the pipeline
+
+```bash
+python -m seraphs.pipeline            # every enabled source in config/sources.yaml
+python -m seraphs.pipeline rbi sebi   # named sources
+```
+
+Each source goes through ingest → auth → diff → extract, and each stage writes
+its outcome to the `work_items` ledger. Re-running with the same `run_id`
+resumes: stages already marked `done` are skipped, so a crash costs neither a
+re-fetch nor a second bill for the same extraction.
+
+Three things this run will not do:
+
+- **Fail because one source failed.** A dead source is a `dead_letters` row and
+  a `failed` work item. The other seventeen still run.
+- **Invent an obligation.** With no API key set, extraction is marked
+  `degraded`, the provider chain that was tried is recorded, and **zero**
+  obligations are written. Every obligation row carries `produced_by`.
+- **Trust a citation.** Every extracted obligation must quote the source
+  verbatim; the quote is substring-checked against the fetched text. Quotes
+  that fail are kept in `dead_letters` and counted into `runs.fabrication_rate`
+  rather than silently dropped.
+
+`demo_standalone.py` fetches the live RBI site and prints one snapshot, without
+touching the database.
+
+## Tests
+
+```bash
+python -m pytest tests/ -q
+```
+
+`tests/test_pipeline.py` runs the pipeline end to end against a stub provider —
+no network, no API key — and checks the guarantees above. `tests/test_llm_layer.py`
+covers the LLM layer with injected fake providers. `tests/test_contract.py`
+covers the stage contracts and the ledger. `tests/test_agent_1.py` covers
+Agent 1's tools.
+
+## Configuration
+
+Copy `.env.example` to `.env`. For anything LLM-backed, `GOOGLE_API_KEY` is the
+only required key; Gemini is the configured primary provider. The Anthropic and
+OpenAI SDKs are imported lazily and are not installed by default — add them to
+`requirements.txt` if you want those fallbacks. Without any key the pipeline
+still runs; it degrades rather than fabricating.
+
+`SERAPHS_DB` overrides the database path for both the application and
+`alembic upgrade head`.
+
+## Optional infrastructure
+
+None. `utils/event_bus.py` (Redis) and `utils/ipfs_client.py` (IPFS) are on
+disk but nothing imports them; content addressing is a local `blobs/` directory
+named by SHA-256, and the stages call each other directly.

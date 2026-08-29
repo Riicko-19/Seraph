@@ -1,3 +1,8 @@
+> **Status: stale and aspirational.** This guide names Claude Sonnet 3.5 as the
+> primary model; the configured primary is Gemini (`GOOGLE_API_KEY`, see
+> `.env.example`). The "95%+ accuracy" figure was never measured. The live LLM
+> layer is `seraphs/llm.py` - not the prompt patterns described here.
+
 # LLM Skills & Optimization Guide for Seraphs 2.0
 **Achieving 95%+ Accuracy & Hallucination-Free Outputs**
 

@@ -1,3 +1,8 @@
+> **Status: design document, not a description of shipped code.**
+> This is the target architecture. Only Agents 1-3 have real implementations;
+> Agents 4-12 return canned data. No blockchain, ZK, Neo4j, or Postgres code is
+> wired up. See the status table in the root `README.md`.
+
 # Seraphs 2.0 - Distributed Multi-Agent Compliance Intelligence System
 ## Advanced Production Architecture
 

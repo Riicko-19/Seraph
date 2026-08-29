@@ -4,7 +4,7 @@ Main agent for external data integration.
 """
 
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, List
 from agents.agent_7_oracle import tools
 
@@ -34,7 +34,7 @@ class OracleAgent:
         
         oracle_data = {
             "agent": "agent-7-oracle",
-            "timestamp": datetime.utcnow().isoformat() + "Z",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
             "sources": {}
         }
         

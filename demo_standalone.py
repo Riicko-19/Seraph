@@ -8,7 +8,12 @@ import requests
 from bs4 import BeautifulSoup
 import hashlib
 import json
-from datetime import datetime
+import sys
+from datetime import datetime, timezone
+
+# Windows consoles default to cp1252, which cannot encode the check marks or
+# the Devanagari in RBI's page. Force UTF-8 rather than mangling the output.
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 print("\n" + "="*80)
 print("SERAPHS 2.0 - Agent 1 Demo: Live Regulatory Fetching".center(80))
@@ -61,13 +66,13 @@ try:
     
     snapshot = {
         "event_type": "INGESTION_SNAPSHOT",
-        "snapshot_id": f"snap-rbi-{datetime.utcnow().strftime('%Y%m%d%H%M%S')}",
+        "snapshot_id": f"snap-rbi-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}",
         "source": {
             "name": "Reserve Bank of India",
             "url": "https://www.rbi.org.in",
             "type": "html"
         },
-        "fetched_at": datetime.utcnow().isoformat() + "Z",
+        "fetched_at": datetime.now(timezone.utc).isoformat(),
         "content": {
             "extracted_text_preview": cleaned[:200],
             "content_type": response.headers.get('Content-Type'),

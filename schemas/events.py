@@ -5,7 +5,7 @@ All agents communicate via standardized events published to Redis Streams.
 These schemas enforce strict typing and validation.
 """
 
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field, HttpUrl
@@ -33,7 +33,7 @@ class EventEnvelope(BaseModel):
     event_id: str = Field(..., description="Unique event identifier (UUID)")
     event_type: EventType = Field(..., description="Type of event")
     payload: Dict[str, Any] = Field(..., description="Event-specific payload")
-    timestamp: datetime = Field(default_factory=datetime.utcnow)
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     source_agent: str = Field(..., description="Agent that published this event")
     trace_id: str = Field(..., description="Trace ID for distributed tracing")
     correlation_id: Optional[str] = Field(None, description="ID of related parent event")

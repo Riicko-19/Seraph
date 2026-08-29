@@ -1,3 +1,8 @@
+> **Status: describes the frontend only.** "100% COMPLETE" refers to the UI
+> shell being scaffolded. The dashboard renders data from `api_backend.py`,
+> which serves generated numbers rather than live pipeline results.
+> See the status table in the root `README.md`.
+
 # 🎉 SERAPHS 2.0 FRONTEND - FOUNDATION COMPLETE!
 
 ## ✅ **100% COMPLETE - READY TO RUN!**

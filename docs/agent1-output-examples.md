@@ -1,3 +1,6 @@
+> **Status: illustrative examples, hand-written, not captured program output.**
+> For real output from a live fetch, run `python demo_standalone.py`.
+
 # Agent 1 Demo - Expected Output Examples
 ## Real Regulatory Data Fetching & Processing
 

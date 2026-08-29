@@ -1,3 +1,7 @@
+> **Status: partly stale.** The `cd` path below is a machine-specific absolute
+> path, and the piecemeal `pip install` lists are superseded by
+> `pip install -r requirements.txt`. See the root `README.md`.
+
 # Quick Start Guide - Running Agent 1
 
 ## Prerequisites
