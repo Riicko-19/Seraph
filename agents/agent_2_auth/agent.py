@@ -38,7 +38,8 @@ class AuthenticityAgent:
 
         tls_proof_result = tools.tls_proof(url, content_hash)
         cert_result = tools.cert_chain_verify(url)
-        consensus_result = tools.multi_fetch_consensus(url, n=3)
+        # The snapshot we just fetched is sample one. One extra request, not three.
+        consensus_result = tools.multi_fetch_consensus(url, n=1, known_text=snapshot.text)
 
         domain = urlparse(url).netloc
         dns_result = tools.dns_verification(domain)
@@ -78,7 +79,13 @@ class AuthenticityAgent:
 
     def _calculate_confidence(self, consensus, tls_proof, cert, domain_check) -> float:
         score = 0.0
-        score += consensus["consensus_score"] * 0.4
+        if consensus.get("conclusive", True):
+            score += consensus["consensus_score"] * 0.4
+        else:
+            # Nothing corroborated the snapshot -- the re-read failed. Half
+            # credit, not full: a single sample cannot agree with itself, and
+            # scoring it 1.0 would claim corroboration that was never obtained.
+            score += 0.2
         if tls_proof["verified"]:
             score += 0.3
         if cert["valid"]:
@@ -88,9 +95,23 @@ class AuthenticityAgent:
         return round(score, 2)
 
     def _should_escalate_to_hitl(self, consensus, tls_proof, domain_check) -> bool:
-        if consensus["consensus_score"] < self.consensus_threshold:
-            print(f"[WARNING] HITL escalation: Low consensus ({consensus['consensus_score']})")
-            return True
+        """What a human is asked to look at.
+
+        Low consensus is REPORTED but no longer escalates on its own. It used to,
+        and on live data that meant every dynamic regulator page sat at
+        `hitl_required: True` permanently -- a queue nobody can clear is a queue
+        nobody reads, which costs more than the check was worth. A disagreement
+        between two reads of the same page is still recorded in the proof and is
+        still a real signal; it is now an input to confidence rather than a trigger.
+
+        TLS failure and a suspicious domain do still escalate. Those have one
+        correct answer and a failure means the content's provenance is unknown.
+        """
+        if consensus.get("conclusive") and consensus["consensus_score"] < self.consensus_threshold:
+            # Two reads of the same URL disagreed on their EXTRACTED TEXT (not on
+            # raw bytes, which never match on an ASP.NET page). Worth logging.
+            print(f"[WARNING] Content differed between reads ({consensus['consensus_score']}) "
+                  f"-- recorded, not escalated")
         if not tls_proof["verified"]:
             print("[WARNING] HITL escalation: TLS failed")
             return True

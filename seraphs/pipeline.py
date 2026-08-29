@@ -35,17 +35,20 @@ makes.
 
 from __future__ import annotations
 
+import contextlib
 import difflib
 import sys
+import time
 import traceback
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Iterator, Optional
 
 import structlog
 
 from agents.agent_1_ingestion.agent import IngestionAgent
 from agents.agent_2_auth.agent import AuthenticityAgent
 from agents.agent_3_diff.agent import DiffAgent
+from seraphs import metrics
 from seraphs.agents import assess_change, extract_obligations
 from seraphs.db import Store
 from seraphs.llm import LLMClient, LLMError
@@ -59,6 +62,15 @@ from seraphs.models import (
     WorkState,
     now_utc,
 )
+from seraphs.resilience import (
+    Abandoned,
+    Deadline,
+    Fault,
+    Heartbeat,
+    classify,
+    retry,
+    signature,
+)
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -69,6 +81,13 @@ logger = get_logger(__name__)
 # ponytail: flat cap. If regulators start publishing documents where the
 # obligations live past 20k chars, chunk per section and extract per chunk.
 MAX_EXTRACT_CHARS = 20_000
+
+# Attempts spent on one source WITHIN a run. Lower than `resilience.MAX_ATTEMPTS`
+# on purpose: the schedule already retries everything every six hours, so the
+# in-run budget only has to survive a blip. Five attempts with a 300-second cap
+# is up to eight minutes on ONE source out of eighteen, inside a thirty-minute
+# window -- the retry policy would become the reason the run misses its deadline.
+INGEST_ATTEMPTS = 3
 
 # The LLM grades change significance on five levels; the ledger's `Severity`
 # has four. Nothing is lost: the model's own wording lands in
@@ -99,6 +118,10 @@ class SourceOutcome:
     rejected: int = 0
     degraded_stages: list[str] = field(default_factory=list)
     error: Optional[str] = None
+    # Set when the source was never attempted: breaker open, or the run ran out
+    # of its window. Distinguishes "we chose not to" from "we tried and failed".
+    skipped: bool = False
+    fault: Optional[str] = None
 
 
 @dataclass
@@ -123,6 +146,14 @@ class RunResult:
     @property
     def failed(self) -> list[SourceOutcome]:
         return [o for o in self.outcomes if o.state is WorkState.FAILED]
+
+    @property
+    def skipped(self) -> list[SourceOutcome]:
+        return [o for o in self.outcomes if o.skipped]
+
+    @property
+    def quarantined(self) -> list[SourceOutcome]:
+        return [o for o in self.outcomes if o.state is WorkState.DEAD]
 
     def __repr__(self) -> str:
         return (
@@ -163,12 +194,93 @@ def _done(store: Store, run_id: str, source_id: str, stage: Stage) -> tuple[bool
     return state == WorkState.DONE.value, snapshot_id
 
 
+def _record_llm(meta) -> None:
+    """Counters for one completed model call. Recorded here rather than inside
+    `llm.py`, which is under test and not to be edited this phase."""
+    metrics.llm_calls_total.labels(
+        provider=meta.provider, outcome="cache_hit" if meta.cache_hit else "ok"
+    ).inc()
+    if meta.cost_usd:
+        metrics.llm_cost_usd_total.inc(meta.cost_usd)
+
+
+@contextlib.contextmanager
+def _timed(stage: Stage) -> Iterator[None]:
+    started = time.monotonic()
+    try:
+        yield
+    finally:
+        metrics.stage_duration_seconds.labels(stage=stage.value).observe(time.monotonic() - started)
+
+
+@contextlib.contextmanager
+def _leased(store: Store, stage: Stage, *, run_id: str, source_id: str) -> Iterator[Optional[str]]:
+    """Hold the lease on one stage, heartbeating, and yield the previous error.
+
+    The lease is what makes a hard kill recoverable: the row is left LEASED with
+    an expiry in the past, and the next process's sweep reclaims it. Nothing
+    reclaims a row whose lease is still in the future, because a slow stage and
+    a dead one look identical from outside and only the clock can tell them
+    apart.
+    """
+    item_id, prior_error = store.claim(stage, run_id=run_id, source_id=source_id)
+    with Heartbeat(lambda: store.heartbeat(item_id)), _timed(stage):
+        yield prior_error
+
+
 # =============================================================================
 # Stages
 # =============================================================================
 
-def _ingest(store: Store, ingest: IngestionAgent, spec: SourceSpec, run_id: str) -> Snapshot:
-    """Fetch, or reuse the snapshot a previous attempt of this run already fetched."""
+def _sleep_within(deadline: Deadline):
+    """A `sleep` that can never outlast the run's own window. A 300-second
+    backoff inside a run with 40 seconds left is 260 seconds of doing nothing
+    and then missing the deadline anyway."""
+    def sleep(seconds: float) -> None:
+        time.sleep(max(0.0, min(seconds, deadline.remaining)))
+    return sleep
+
+
+def _record_source_failure(
+    store: Store, run_id: str, spec: SourceSpec, outcome: SourceOutcome, exc: BaseException
+) -> None:
+    """One source's run ended badly. Classify it, park it in the right state,
+    and leave a replayable record.
+
+    The distinction that matters: a TERMINAL or POISON failure is QUARANTINED
+    (state DEAD) because another attempt is another identical failure, while an
+    exhausted transient stays FAILED with a `next_attempt_at` -- it is expected
+    back.
+    """
+    fault = exc.fault if isinstance(exc, Abandoned) else classify(exc)
+    error = signature(exc.error if isinstance(exc, Abandoned) else exc)
+    quarantined = fault in (Fault.TERMINAL, Fault.POISON)
+
+    outcome.state = WorkState.DEAD if quarantined else WorkState.FAILED
+    outcome.error, outcome.fault = error, fault.value
+
+    store.checkpoint(
+        Stage.INGEST, outcome.state, run_id=run_id, source_id=spec.id, error=error,
+        retry_at=None if quarantined else now_utc(),
+    )
+    store.dead_letter(
+        Stage.INGEST, error, traceback=traceback.format_exc(), run_id=run_id,
+        source_id=spec.id, fault=fault.value, payload_ref=spec.url,
+    )
+    logger.error("source_failed", source_id=spec.id, fault=fault.value,
+                 quarantined=quarantined, error=error)
+
+
+def _ingest(store: Store, ingest: IngestionAgent, spec: SourceSpec, run_id: str,
+            deadline: Deadline) -> Snapshot:
+    """Fetch, or reuse the snapshot a previous attempt of this run already fetched.
+
+    Every failed attempt is recorded against the source's breaker. That is
+    deliberate rather than once-per-run: a source that is down stays down for
+    all five attempts, and a breaker that needed five separate RUNS to open
+    would take a day and a half to notice an outage that the first run already
+    proved.
+    """
     resumable, snapshot_id = _done(store, run_id, spec.id, Stage.INGEST)
     if resumable and snapshot_id:
         existing = store.snapshot(snapshot_id)
@@ -177,7 +289,26 @@ def _ingest(store: Store, ingest: IngestionAgent, spec: SourceSpec, run_id: str)
                         snapshot_id=snapshot_id)
             return existing
 
-    snapshot = ingest.fetch_source(spec)
+    def failed(attempt: int, fault: Fault, delay: float, exc: BaseException) -> None:
+        store.record_fetch_outcome(spec.id, ok=False, error=signature(exc))
+        logger.warning("fetch_retry", source_id=spec.id, attempt=attempt, fault=fault.value,
+                       delay_seconds=round(delay, 2), error=str(exc))
+
+    with _leased(store, Stage.INGEST, run_id=run_id, source_id=spec.id) as prior_error:
+        try:
+            snapshot = retry(
+                lambda: ingest.fetch_source(spec),
+                attempts=INGEST_ATTEMPTS,
+                prior_error=prior_error,
+                sleep=_sleep_within(deadline),
+                on_retry=failed,
+            )
+        except Abandoned as abandoned:
+            # `fetch_source` records only its successes; without this the
+            # breaker could never open on the pipeline's own code path.
+            store.record_fetch_outcome(spec.id, ok=False, error=signature(abandoned.error))
+            raise
+
     store.checkpoint(Stage.INGEST, WorkState.DONE, run_id=run_id, source_id=spec.id,
                      snapshot_id=snapshot.snapshot_id)
     return snapshot
@@ -196,17 +327,21 @@ def _auth(store: Store, auth: AuthenticityAgent, snapshot: Snapshot, run_id: str
         logger.info("stage_resumed", stage=Stage.AUTH.value, source_id=snapshot.source_id)
         return
     try:
-        proof = auth.verify_snapshot(snapshot)
+        with _leased(store, Stage.AUTH, run_id=run_id, source_id=snapshot.source_id):
+            proof = auth.verify_snapshot(snapshot)
         store.checkpoint(Stage.AUTH, WorkState.DONE, run_id=run_id,
                          source_id=snapshot.source_id, snapshot_id=snapshot.snapshot_id)
         logger.info("auth_complete", source_id=snapshot.source_id, verified=proof.verified,
-                    confidence=proof.confidence, hitl_required=proof.hitl_required)
+                    confidence=proof.confidence, hitl_required=proof.hitl_required,
+                    consensus=proof.consensus.get("consensus_score"),
+                    consensus_conclusive=proof.consensus.get("conclusive"))
     except Exception as exc:
         store.checkpoint(Stage.AUTH, WorkState.FAILED, run_id=run_id,
                          source_id=snapshot.source_id, snapshot_id=snapshot.snapshot_id,
-                         error=f"{type(exc).__name__}: {exc}")
-        store.dead_letter(Stage.AUTH, f"{type(exc).__name__}: {exc}",
+                         error=signature(exc))
+        store.dead_letter(Stage.AUTH, signature(exc),
                           traceback=traceback.format_exc(), run_id=run_id,
+                          source_id=snapshot.source_id, fault=Fault.TRANSIENT.value,
                           payload_ref=snapshot.snapshot_id)
         logger.warning("auth_failed", source_id=snapshot.source_id, error=str(exc))
 
@@ -236,18 +371,22 @@ def _diff(
         return analysis, added, removed
 
     try:
-        verdict, meta = assess_change(
-            removed=removed, added=added, source=snapshot.source, client=client
-        )
+        with _leased(store, Stage.DIFF, run_id=run_id, source_id=snapshot.source_id):
+            verdict, meta = assess_change(
+                removed=removed, added=added, source=snapshot.source, client=client
+            )
+        _record_llm(meta)
     except LLMError as exc:
+        metrics.llm_calls_total.labels(provider="none", outcome="unavailable").inc()
         outcome.degraded_stages.append(Stage.DIFF.value)
         store.checkpoint(Stage.DIFF, WorkState.DEGRADED, run_id=run_id,
                          source_id=snapshot.source_id, snapshot_id=snapshot.snapshot_id,
                          error=f"{type(exc).__name__}: {exc}")
         store.dead_letter(
             Stage.DIFF,
-            f"{type(exc).__name__}: {exc} | providers tried: {_provider_chain(client)}",
+            f"{signature(exc)} | providers tried: {_provider_chain(client)}",
             run_id=run_id, payload_ref=snapshot.snapshot_id,
+            source_id=snapshot.source_id, fault=Fault.TRANSIENT.value,
         )
         logger.warning("diff_degraded", source_id=snapshot.source_id, error=str(exc),
                        providers=_provider_chain(client),
@@ -293,12 +432,15 @@ def _extract(
         context += f" | newly added text:\n{added[:2000]}"
 
     try:
-        report, meta = extract_obligations(
-            text=text, source=snapshot.source, client=client, change_type=context
-        )
+        with _leased(store, Stage.EXTRACT, run_id=run_id, source_id=snapshot.source_id):
+            report, meta = extract_obligations(
+                text=text, source=snapshot.source, client=client, change_type=context
+            )
+        _record_llm(meta)
     except (LLMError, ValueError) as exc:
         # ValueError: extract_obligations() refuses empty input rather than
         # letting a stage report success on nothing.
+        metrics.llm_calls_total.labels(provider="none", outcome="unavailable").inc()
         outcome.state = WorkState.DEGRADED
         outcome.degraded_stages.append(Stage.EXTRACT.value)
         outcome.error = f"{type(exc).__name__}: {exc}"
@@ -309,6 +451,7 @@ def _extract(
             Stage.EXTRACT,
             f"{outcome.error} | providers tried: {_provider_chain(client)}",
             run_id=run_id, payload_ref=snapshot.snapshot_id,
+            source_id=snapshot.source_id, fault=Fault.TRANSIENT.value,
         )
         logger.warning("extract_degraded", source_id=snapshot.source_id, error=str(exc),
                        providers=_provider_chain(client), obligations_written=0)
@@ -338,6 +481,9 @@ def _extract(
         store.dead_letter(
             Stage.EXTRACT, f"rejected citation ({reason}): {obligation.text!r}",
             run_id=run_id, payload_ref=snapshot.snapshot_id,
+            # Not a retry class: nothing failed, the model cited something that
+            # was not there. Labelled so it never looks replayable.
+            source_id=snapshot.source_id, fault="fabrication",
         )
 
     outcome.obligations = len(report.kept)
@@ -360,18 +506,35 @@ def run_pipeline(
     run_id: str,
     store: Store,
     client: Optional[LLMClient] = None,
+    deadline: Optional[Deadline] = None,
 ) -> RunResult:
     """Run every named source through ingest -> auth -> diff -> extract.
 
     `client` defaults to an `LLMClient` backed by the `llm_cache` table, so a
     resumed or repeated run never pays twice for an identical prompt. Pass one
     explicitly to inject providers.
+
+    Three things guard the run as a whole:
+
+    * a **startup sweep** reclaims work items whose lease genuinely expired --
+      the rows a hard-killed process left behind. Rows whose lease is still
+      running are left alone; a slow stage and a dead one are indistinguishable
+      except by the clock.
+    * a **per-source breaker**: while it is open the source is SKIPPED and the
+      run continues. Eighteen regulators are eighteen independent servers.
+    * a **deadline**: a run that cannot finish inside its window stops with a
+      ledger that says so, rather than overlapping the next scheduled run.
     """
     if client is None:
         client = LLMClient(cache=store.llm_cache())
+    deadline = deadline or Deadline()
 
     structlog.contextvars.bind_contextvars(run_id=run_id)
     store.start_run(run_id)
+
+    reclaimed = store.reclaim_expired_leases()
+    if reclaimed:
+        logger.warning("leases_reclaimed", count=reclaimed)
 
     by_id = {s.id: s for s in store.sources(enabled_only=False)}
     ingest = IngestionAgent(store, sources=[by_id[i] for i in source_ids if i in by_id])
@@ -393,8 +556,29 @@ def run_pipeline(
             continue
 
         outcome = SourceOutcome(source_id=source_id, state=WorkState.DONE)
+
+        if deadline.expired():
+            # Not a failure of this source -- it was never tried. Skipping the
+            # rest is what stops a wedged run from overlapping the next one.
+            outcome.state, outcome.skipped = WorkState.PENDING, True
+            outcome.error = "run deadline exceeded before this source was attempted"
+            store.checkpoint(Stage.INGEST, WorkState.PENDING, run_id=run_id,
+                             source_id=source_id, error=outcome.error)
+            logger.warning("source_skipped", source_id=source_id, reason="deadline")
+            result.outcomes.append(outcome)
+            continue
+
+        if not store.breaker_allows(source_id):
+            state, failures = store.breaker_status(source_id)
+            outcome.state, outcome.skipped = WorkState.PENDING, True
+            outcome.error = f"circuit breaker {state} after {failures} consecutive failures"
+            logger.warning("source_skipped", source_id=source_id, reason="breaker_open",
+                           consecutive_failures=failures)
+            result.outcomes.append(outcome)
+            continue
+
         try:
-            snapshot = _ingest(store, ingest, spec, run_id)
+            snapshot = _ingest(store, ingest, spec, run_id, deadline)
             outcome.snapshot_id = snapshot.snapshot_id
             outcome.changed = snapshot.changed
 
@@ -411,21 +595,18 @@ def run_pipeline(
         except Exception as exc:
             # Anything the stages did not classify: fetch failure, parse
             # failure, a bug. One source, one dead letter, run continues.
-            outcome.state = WorkState.FAILED
-            outcome.error = f"{type(exc).__name__}: {exc}"
-            store.checkpoint(Stage.INGEST, WorkState.FAILED, run_id=run_id,
-                             source_id=source_id, error=outcome.error)
-            store.dead_letter(Stage.INGEST, outcome.error, traceback=traceback.format_exc(),
-                              run_id=run_id, payload_ref=spec.url)
-            logger.error("source_failed", source_id=source_id, error=str(exc))
+            _record_source_failure(store, run_id, spec, outcome, exc)
 
         result.kept += outcome.obligations
         result.rejected += outcome.rejected
         result.outcomes.append(outcome)
 
+    store.work_item_counts()  # refresh the ledger gauges
+
+    attempted = [o for o in result.outcomes if not o.skipped]
     outcome_label = (
-        "failed" if len(result.failed) == len(result.outcomes) and result.outcomes
-        else "degraded" if result.degraded or result.failed
+        "failed" if attempted and len(result.failed) + len(result.quarantined) == len(attempted)
+        else "degraded" if result.degraded or result.failed or result.quarantined or result.skipped
         else "success"
     )
     store.finish_run(

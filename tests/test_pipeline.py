@@ -82,8 +82,9 @@ def offline(monkeypatch):
         "verified": True, "cipher_suite": "TLS_AES_256_GCM_SHA384",
         "server_cert_fingerprint": "aa:bb", "signature": "sig"})
     monkeypatch.setattr(auth_tools, "cert_chain_verify", lambda url: {"valid": True, "issuer": "Test CA"})
-    monkeypatch.setattr(auth_tools, "multi_fetch_consensus", lambda url, n=3: {
-        "consensus_score": 1.0, "sources_checked": n, "hashes": [], "majority_hash": "x"})
+    monkeypatch.setattr(auth_tools, "multi_fetch_consensus", lambda url, n=2, known_text=None: {
+        "consensus_score": 1.0, "sources_checked": n, "hashes": [], "majority_hash": "x",
+        "conclusive": True})
     monkeypatch.setattr(auth_tools, "dns_verification", lambda d: {"resolved": True, "records": []})
     monkeypatch.setattr(auth_tools, "domain_authenticity_check",
                         lambda d: {"is_legitimate": True, "risk_score": 0.0})
