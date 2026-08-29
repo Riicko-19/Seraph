@@ -28,7 +28,7 @@ import hashlib
 import json
 import os
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator, MutableMapping, Optional
 
@@ -51,6 +51,7 @@ from sqlalchemy import (
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
+from seraphs import metrics
 from seraphs.models import (
     BreakerState,
     Snapshot,
@@ -59,9 +60,15 @@ from seraphs.models import (
     WorkState,
     now_utc,
 )
+from seraphs.resilience import breaker_after, breaker_gate
 
 DEFAULT_DB_PATH = "seraphs.db"
 DEFAULT_BLOB_DIR = "blobs"
+
+# How long a claimed work item stays claimed without a heartbeat. Long enough
+# that a slow-but-alive stage is never stolen, short enough that a crashed one
+# is reclaimed on the next run rather than the next quarter.
+LEASE_SECONDS = 300
 
 
 # =============================================================================
@@ -200,6 +207,15 @@ class SnapshotRow(Base):
 class WorkItem(Base):
     """The job ledger. One row per (stage, unit of work)."""
     __tablename__ = "work_items"
+    __table_args__ = (
+        # `checkpoint()` and `claim()` both do select-then-insert. With one
+        # worker that is fine; with two, both selects miss and both insert, and
+        # the stage runs twice. The constraint is what makes the read-modify-
+        # write safe -- SQLite raises instead of duplicating, and the loser
+        # re-reads. Replayed items carry run_id=NULL, and SQLite treats NULLs
+        # as distinct, so replays never collide with the run they came from.
+        UniqueConstraint("run_id", "source_id", "stage", name="uq_work_items_run_source_stage"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     run_id: Mapped[Optional[str]] = mapped_column(String(64), ForeignKey("runs.run_id"), index=True)
@@ -255,9 +271,15 @@ class DeadLetter(Base):
     run_id: Mapped[Optional[str]] = mapped_column(String(64))
     work_item_id: Mapped[Optional[int]] = mapped_column(Integer)
     stage: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    # Which source failed, and how it was classified. Without the source id a
+    # dead letter cannot be replayed -- payload_ref held a URL or a snapshot id
+    # depending on the stage that wrote it, and neither identifies the work.
+    source_id: Mapped[Optional[str]] = mapped_column(String(64), index=True)
+    fault: Mapped[Optional[str]] = mapped_column(String(16))
     error: Mapped[str] = mapped_column(Text, nullable=False)
     traceback: Mapped[Optional[str]] = mapped_column(Text)
     payload_ref: Mapped[Optional[str]] = mapped_column(Text)
+    replayed_at: Mapped[Optional[datetime]] = mapped_column(UtcDateTime)
     created_at: Mapped[datetime] = mapped_column(UtcDateTime, default=now_utc, nullable=False)
 
 
@@ -402,6 +424,10 @@ class Store:
         # code it migrates for point at different files.
         self.db_path = db_path or os.getenv("SERAPHS_DB", DEFAULT_DB_PATH)
         self.blob_dir = Path(blob_dir)
+        # Per-store so a deployment whose stages are fast can hold shorter
+        # leases (a crash is then noticed in seconds, not minutes) without
+        # every call site passing the number.
+        self.lease_seconds = LEASE_SECONDS
         self.engine = make_engine(self.db_path)
         self.session_factory = sessionmaker(bind=self.engine, future=True)
         if create:
@@ -494,21 +520,41 @@ class Store:
             ]
 
     def record_fetch_outcome(self, source_id: str, *, ok: bool, error: str | None = None) -> None:
-        """Circuit-breaker bookkeeping. Phase 3 reads `breaker_state`."""
+        """Circuit-breaker bookkeeping, persisted -- so it survives the restart
+        that repeated failure tends to cause."""
         with self.session() as s:
             row = s.get(Source, source_id)
             if row is None:
                 return
+            state, failures = breaker_after(ok, row.breaker_state, row.consecutive_failures)
+            # `last_fetch_at` doubles as "when did the breaker open": while OPEN
+            # no fetch happens, so it stays pinned at the failure that opened it
+            # and the 30-minute cooldown is measured from the right instant.
             row.last_fetch_at = now_utc()
-            if ok:
-                row.consecutive_failures = 0
-                row.breaker_state = BreakerState.CLOSED.value
-                row.last_error = None
-            else:
-                row.consecutive_failures += 1
-                row.last_error = error
-                if row.consecutive_failures >= 3:
-                    row.breaker_state = BreakerState.OPEN.value
+            row.breaker_state, row.consecutive_failures = state.value, failures
+            row.last_error = None if ok else error
+        metrics.fetch_total.labels(source=source_id, outcome="ok" if ok else "error").inc()
+        metrics.breaker_state.labels(source=source_id).set(metrics.BREAKER_LEVEL[state.value])
+
+    def breaker_allows(self, source_id: str) -> bool:
+        """May we fetch this source? Applies the OPEN -> HALF_OPEN transition
+        and persists it, so the one probe after the cooldown is granted exactly
+        once even across processes."""
+        with self.session() as s:
+            row = s.get(Source, source_id)
+            if row is None:
+                return True
+            state, allowed = breaker_gate(
+                row.breaker_state, row.consecutive_failures, row.last_fetch_at, now_utc()
+            )
+            row.breaker_state = state.value
+        metrics.breaker_state.labels(source=source_id).set(metrics.BREAKER_LEVEL[state.value])
+        return allowed
+
+    def breaker_status(self, source_id: str) -> tuple[str, int]:
+        with self.session() as s:
+            row = s.get(Source, source_id)
+            return (row.breaker_state, row.consecutive_failures) if row else ("closed", 0)
 
     # -- snapshots ---------------------------------------------------------
 
@@ -615,6 +661,7 @@ class Store:
         source_id: str,
         snapshot_id: str | None = None,
         error: str | None = None,
+        retry_at: datetime | None = None,
     ) -> None:
         """Record the outcome of one (run, source, stage) in the ledger.
 
@@ -636,9 +683,17 @@ class Store:
                 # so a freshly constructed row has None there until then.
                 row = WorkItem(run_id=run_id, source_id=source_id, stage=stage.value, attempts=0)
                 s.add(row)
+            # A leased row already had this attempt counted by `claim()`.
+            # Counting it again here would double every number the retry and
+            # poison logic reads.
+            if row.state != WorkState.LEASED.value:
+                row.attempts += 1
             row.state = state.value
-            row.attempts += 1
             row.last_error = error
+            row.lease_expires_at = None  # the work is over; stop holding the lease
+            # NULL means "do not come back": a quarantined item is not waiting
+            # for a clock, it is waiting for a human or a replay.
+            row.next_attempt_at = retry_at
             if snapshot_id is not None:
                 row.snapshot_id = snapshot_id
 
@@ -655,6 +710,98 @@ class Store:
                 )
             ).first()
             return (row.state, row.snapshot_id) if row else (None, None)
+
+    # -- leases ------------------------------------------------------------
+
+    def claim(
+        self,
+        stage: Stage,
+        *,
+        run_id: str,
+        source_id: str,
+        lease_seconds: int | None = None,
+    ) -> tuple[int, Optional[str]]:
+        """Take the lease on one (run, source, stage). Returns
+        `(work_item_id, previous error)`.
+
+        The previous error is what makes poison detectable: an identical
+        signature two attempts running means the retry changed nothing.
+        """
+        now = now_utc()
+        ttl = self.lease_seconds if lease_seconds is None else lease_seconds
+        with self.session() as s:
+            row = s.scalars(
+                select(WorkItem).where(
+                    WorkItem.run_id == run_id,
+                    WorkItem.source_id == source_id,
+                    WorkItem.stage == stage.value,
+                )
+            ).first()
+            if row is None:
+                row = WorkItem(run_id=run_id, source_id=source_id, stage=stage.value, attempts=0)
+                s.add(row)
+            prior_error = row.last_error
+            row.state = WorkState.LEASED.value
+            row.attempts += 1
+            row.lease_expires_at = now + timedelta(seconds=ttl)
+            row.next_attempt_at = None
+            s.flush()
+            return row.id, prior_error
+
+    def heartbeat(self, work_item_id: int, *, lease_seconds: int | None = None) -> None:
+        """Push the lease out while the work is genuinely still running.
+
+        Conditional on the row still being LEASED: if a sweep already reclaimed
+        it, this must not silently take it back.
+        """
+        with self.session() as s:
+            s.execute(
+                WorkItem.__table__.update()
+                .where(WorkItem.id == work_item_id, WorkItem.state == WorkState.LEASED.value)
+                .values(lease_expires_at=now_utc() + timedelta(
+                    seconds=self.lease_seconds if lease_seconds is None else lease_seconds))
+            )
+
+    def reclaim_expired_leases(self, *, now: Optional[datetime] = None) -> int:
+        """Startup sweep. Returns how many rows were reclaimed.
+
+        `lease_expires_at < now` is the ONLY test. A row sitting in LEASED is
+        not evidence of a dead worker -- a slow fetch looks identical -- so a
+        sweep that reclaimed on state alone would hand live work to a second
+        worker and run the stage twice. One conditional UPDATE, so two workers
+        sweeping at once cannot both win the same row.
+        """
+        now = now or now_utc()
+        with self.session() as s:
+            result = s.execute(
+                WorkItem.__table__.update()
+                .where(
+                    WorkItem.state == WorkState.LEASED.value,
+                    WorkItem.lease_expires_at.is_not(None),
+                    WorkItem.lease_expires_at < now,
+                )
+                .values(
+                    state=WorkState.PENDING.value,
+                    lease_expires_at=None,
+                    next_attempt_at=now,
+                    last_error="lease expired -- worker died mid-stage",
+                )
+            )
+            return int(result.rowcount or 0)
+
+    def work_item_counts(self) -> dict[str, int]:
+        """Ledger census, and the source of the `work_items_by_state` gauge."""
+        from sqlalchemy import func
+
+        with self.session() as s:
+            counts = dict(
+                s.execute(select(WorkItem.state, func.count()).group_by(WorkItem.state)).all()
+            )
+        for state in WorkState:
+            metrics.work_items_by_state.labels(state=state.value).set(counts.get(state.value, 0))
+        return counts
+
+    # -- queue -------------------------------------------------------------
 
     def enqueue(
         self,
@@ -683,12 +830,72 @@ class Store:
         run_id: str | None = None,
         work_item_id: int | None = None,
         payload_ref: str | None = None,
-    ) -> None:
+        source_id: str | None = None,
+        fault: str | None = None,
+    ) -> int:
         with self.session() as s:
-            s.add(DeadLetter(
+            row = DeadLetter(
                 run_id=run_id, work_item_id=work_item_id, stage=stage.value,
+                source_id=source_id, fault=fault,
                 error=error, traceback=traceback, payload_ref=payload_ref,
-            ))
+            )
+            s.add(row)
+            s.flush()
+            return row.id
+
+    def dead_letters(self, *, unreplayed_only: bool = False) -> list[DeadLetter]:
+        with self.session_factory() as s:
+            q = select(DeadLetter).order_by(DeadLetter.id)
+            if unreplayed_only:
+                q = q.where(DeadLetter.replayed_at.is_(None))
+            return list(s.scalars(q))
+
+    def replay_dead_letter(self, dead_letter_id: int) -> int:
+        """Re-enqueue the work a dead letter records. Returns the new work item id.
+
+        The replayed item carries `run_id=None`: it is a fresh unit of work, not
+        a resumption of a run that already finished, and a NULL run_id is what
+        keeps it from colliding with the finished run's ledger row. The dead
+        letter is stamped rather than deleted -- the failure happened, and a
+        record that erases itself on replay cannot answer "how often did this
+        break" later.
+        """
+        with self.session() as s:
+            row = s.get(DeadLetter, dead_letter_id)
+            if row is None:
+                raise KeyError(f"no dead letter {dead_letter_id}")
+            if row.source_id is None:
+                raise ValueError(
+                    f"dead letter {dead_letter_id} has no source_id; nothing to replay"
+                )
+            item = WorkItem(
+                run_id=None, stage=row.stage, source_id=row.source_id,
+                snapshot_id=row.payload_ref if str(row.payload_ref).startswith("snap-") else None,
+                state=WorkState.PENDING.value, attempts=0, next_attempt_at=now_utc(),
+                last_error=None,  # a replay starts clean, or it is poison on arrival
+            )
+            s.add(item)
+            row.replayed_at = now_utc()
+            s.flush()
+            return item.id
+
+    # -- backup ------------------------------------------------------------
+
+    def vacuum_into(self, directory: str | Path = "backups") -> Path:
+        """Consistent on-line backup to a timestamped file.
+
+        `VACUUM INTO` is SQLite's own snapshot: it holds a read transaction, so
+        it is safe while the pipeline is writing, and it produces a single
+        compacted file with no WAL to reunite. Copying the .db out from under
+        WAL is the thing that silently produces a truncated backup.
+        """
+        target = Path(directory) / f"seraphs-{now_utc().strftime('%Y%m%dT%H%M%SZ')}.db"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with self.engine.connect() as conn:
+            # No bind parameters: VACUUM INTO takes a literal. The path is ours,
+            # not user input, and the quote-doubling keeps it valid anyway.
+            conn.exec_driver_sql(f"VACUUM INTO '{str(target).replace(chr(39), chr(39) * 2)}'")
+        return target
 
     def save_obligations(self, records: Iterable[Any]) -> int:
         """Persist ObligationRecord models."""
@@ -710,5 +917,5 @@ __all__ = [
     "Run", "Source", "SnapshotRow", "WorkItem", "ObligationRow",
     "LLMCacheRow", "DeadLetter",
     "make_engine", "parse_sources_yaml",
-    "DEFAULT_DB_PATH", "DEFAULT_BLOB_DIR",
+    "DEFAULT_DB_PATH", "DEFAULT_BLOB_DIR", "LEASE_SECONDS",
 ]

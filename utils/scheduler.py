@@ -1,200 +1,183 @@
 """
-Real-time scheduling for automated regulatory monitoring.
-Uses APScheduler for cron-style scheduling.
+Scheduled runs of the pipeline.
+
+Every job body used to be `print("[PLACEHOLDER] Would fetch from ...")`. The
+scheduler ran, reported jobs, logged activity, and fetched nothing. It now
+calls `run_pipeline`.
+
+Three APScheduler settings carry the weight, and none of them is a default:
+
+  * ``max_instances=1`` -- one run of a job at a time. The pipeline resumes on
+    ``run_id`` and leases its work items, so a second concurrent instance is
+    survivable, but two runs racing over the same eighteen sources doubles the
+    request rate at exactly the regulators that ban IPs for it.
+  * ``coalesce=True`` -- a backlog of missed runs collapses into ONE. Without
+    it, six hours of downtime produces a queue of missed 6-hourly runs that all
+    fire the moment the process comes back, which is a self-inflicted outage on
+    top of the one you just recovered from.
+  * ``misfire_grace_time`` -- a run that comes due while the process is down is
+    executed if it is still worth executing, and dropped if it is not. The
+    default is 1 second, which silently drops almost every missed run.
+
+Sources are grouped by ``priority`` from the DATABASE, not by re-parsing
+config/sources.yaml. The YAML has entries carrying a ``frequency`` key that no
+longer exists in `SourceSpec` and entries missing required fields entirely; the
+store is the validated view of it, and it names its rejections.
+
+    python -m utils.scheduler list    # show the jobs and their next run times
+    python -m utils.scheduler         # run
 """
 
-from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from __future__ import annotations
+
+from apscheduler.schedulers.blocking import BlockingScheduler
 from apscheduler.triggers.cron import CronTrigger
-from datetime import datetime
-import asyncio
-import yaml
-from pathlib import Path
+
+from seraphs.db import Store
+from seraphs.models import now_utc
+from seraphs.pipeline import run_pipeline
+from seraphs.resilience import RUN_DEADLINE_SECONDS
+from utils.logger import configure_logging, get_logger
+
+logger = get_logger(__name__)
+
+# A run that came due while the process was down is worth executing for about
+# half its own interval; past that the next scheduled run is closer than the
+# missed one, so running it is pure duplicated load.
+GRACE_SECONDS = 3 * 3600
+
+JOB_DEFAULTS = {
+    "max_instances": 1,
+    "coalesce": True,
+    "misfire_grace_time": GRACE_SECONDS,
+}
 
 
 class ComplianceScheduler:
+    """Automated scheduler for regulatory fetching.
+
+    * critical sources: every 6 hours
+    * high priority:    daily at 09:00
+    * everything else:  Mondays at 09:00
+    * backup:           nightly at 23:00
     """
-    Automated scheduler for regulatory fetching.
-    
-    Features:
-    - Critical sources: Every 6 hours
-    - High priority: Daily at 9 AM
-    - Medium/weekly: Weekly on Monday
-    - Blockchain anchoring: Daily at 11 PM
-    """
-    
-    def __init__(self, config_path: str = "config/sources.yaml"):
-        self.scheduler = AsyncIOScheduler()
-        self.config_path = config_path
-        self.sources = self._load_sources()
-        
-        # Organize by frequency
-        self.critical_sources = [s for s in self.sources if s.get('priority') == 'critical']
-        self.daily_sources = [s for s in self.sources if s.get('frequency') == 'daily']
-        self.weekly_sources = [s for s in self.sources if s.get('frequency') == 'weekly']
-        
-        print(f"[INFO] Scheduler initialized")
-        print(f"  Critical sources (6h): {len(self.critical_sources)}")
-        print(f"  Daily sources: {len(self.daily_sources)}")
-        print(f"  Weekly sources: {len(self.weekly_sources)}")
-    
-    def _load_sources(self):
-        """Load sources from YAML config"""
-        config_file = Path(self.config_path)
-        
-        if not config_file.exists():
-            print(f"[WARNING] Config not found: {self.config_path}")
-            return []
-        
-        with open(config_file) as f:
-            config = yaml.safe_load(f)
-        
-        return config.get('sources', [])
-    
-    def setup_jobs(self):
-        """Set up all scheduled jobs"""
-        
-        # Critical sources: Every 6 hours (0, 6, 12, 18)
-        self.scheduler.add_job(
-            self.fetch_critical_sources,
-            CronTrigger(hour='0,6,12,18', minute=0),
-            id='fetch_critical',
-            name='Fetch Critical Sources (RBI, SEBI, SEC)',
-            replace_existing=True
-        )
-        
-        # Daily sources: 9 AM UTC
-        self.scheduler.add_job(
-            self.fetch_daily_sources,
-            CronTrigger(hour=9, minute=0),
-            id='fetch_daily',
-            name='Fetch Daily Sources',
-            replace_existing=True
-        )
-        
-        # Weekly sources: Monday 9 AM
-        self.scheduler.add_job(
-            self.fetch_weekly_sources,
-            CronTrigger(day_of_week='mon', hour=9, minute=0),
-            id='fetch_weekly',
-            name='Fetch Weekly Sources',
-            replace_existing=True
-        )
-        
-        # Blockchain anchoring: Daily at 11 PM
-        self.scheduler.add_job(
-            self.daily_blockchain_anchor,
-            CronTrigger(hour=23, minute=0),
-            id='blockchain_anchor',
-            name='Daily Cardano Anchoring',
-            replace_existing=True
-        )
-        
-        print(f"[SUCCESS] {len(self.scheduler.get_jobs())} jobs scheduled")
-    
-    async def fetch_critical_sources(self):
-        """Fetch critical priority sources (every 6 hours)"""
-        print(f"\n[SCHEDULER] Fetching critical sources @ {datetime.now()}")
-        
-        for source in self.critical_sources:
-            try:
-                print(f"  Fetching: {source['name']}")
-                await self._run_agent_1(source)
-            except Exception as e:
-                print(f"  [ERROR] {source['id']}: {e}")
-    
-    async def fetch_daily_sources(self):
-        """Fetch daily sources (9 AM)"""
-        print(f"\n[SCHEDULER] Fetching daily sources @ {datetime.now()}")
-        
-        for source in self.daily_sources:
-            try:
-                print(f"  Fetching: {source['name']}")
-                await self._run_agent_1(source)
-            except Exception as e:
-                print(f"  [ERROR] {source['id']}: {e}")
-    
-    async def fetch_weekly_sources(self):
-        """Fetch weekly sources (Monday)"""
-        print(f"\n[SCHEDULER] Fetching weekly sources @ {datetime.now()}")
-        
-        for source in self.weekly_sources:
-            try:
-                print(f"  Fetching: {source['name']}")
-                await self._run_agent_1(source)
-            except Exception as e:
-                print(f"  [ERROR] {source['id']}: {e}")
-    
-    async def daily_blockchain_anchor(self):
-        """Anchor daily Merkle root to Cardano"""
-        print(f"\n[SCHEDULER] Blockchain anchoring @ {datetime.now()}")
-        
+
+    def __init__(self, db_path: str | None = None):
+        self.db_path = db_path
+        self.scheduler = BlockingScheduler(job_defaults=JOB_DEFAULTS)
+
+    # -- sources -----------------------------------------------------------
+
+    def _store(self) -> Store:
+        """A fresh store per job. APScheduler runs jobs on pool threads and
+        SQLite connections are not worth sharing across them."""
+        return Store(self.db_path) if self.db_path else Store()
+
+    def source_ids(self, priorities: set[str]) -> list[str]:
+        store = self._store()
         try:
-            # Compute daily Merkle root
-            # merkle_root = compute_daily_merkle_root()
-            
-            # Anchor to Cardano
-            # tx_hash = anchor_to_cardano(merkle_root)
-            
-            print(f"  [INFO] Blockchain anchoring placeholder")
-            print(f"  [TODO] Integrate Cardano/Midnight anchoring")
-        except Exception as e:
-            print(f"  [ERROR] Anchoring failed: {e}")
-    
-    async def _run_agent_1(self, source: dict):
-        """Run Agent 1 for a source (placeholder)"""
-        # In production, import and run actual Agent 1
-        print(f"    [PLACEHOLDER] Would fetch from {source['url']}")
-        
-        # TODO: Actual implementation
-        # from agents.agent_1_ingestion.agent import IngestionAgent
-        # agent = IngestionAgent()
-        # snapshot = agent.fetch_source(source)
-        # publish_event(snapshot)
-    
-    def start(self):
-        """Start the scheduler"""
+            report = store.seed_sources_from_yaml()
+            for ident, why in report.rejected:
+                logger.warning("source_rejected", source=ident, reason=why)
+            return [s.id for s in store.sources() if s.priority in priorities]
+        finally:
+            store.close()
+
+    # -- jobs --------------------------------------------------------------
+
+    def run_group(self, label: str, priorities: set[str]) -> None:
+        """One pipeline run over one priority group."""
+        source_ids = self.source_ids(priorities)
+        if not source_ids:
+            logger.warning("scheduled_run_empty", group=label)
+            return
+
+        run_id = f"run-{label}-{now_utc().strftime('%Y%m%d-%H%M%S')}"
+        logger.info("scheduled_run_started", group=label, run_id=run_id,
+                    sources=len(source_ids))
+
+        store = self._store()
+        try:
+            result = run_pipeline(source_ids, run_id=run_id, store=store)
+            logger.info("scheduled_run_finished", group=label, run_id=run_id,
+                        obligations=result.kept, failed=len(result.failed),
+                        skipped=len(result.skipped), degraded=len(result.degraded))
+        except Exception as exc:
+            # A job that raises is a job APScheduler will not schedule again in
+            # some configurations. One source failing never reaches here --
+            # run_pipeline handles that -- so anything that does is a bug worth
+            # a loud line, not a dead scheduler.
+            logger.error("scheduled_run_crashed", group=label, run_id=run_id, error=str(exc))
+        finally:
+            store.close()
+
+    def nightly_backup(self) -> None:
+        """`VACUUM INTO` a timestamped file. That is the whole backup strategy,
+        and for a 72-events-a-day SQLite file it is sufficient."""
+        store = self._store()
+        try:
+            path = store.vacuum_into()
+            logger.info("backup_written", path=str(path), bytes=path.stat().st_size)
+        except Exception as exc:
+            logger.error("backup_failed", error=str(exc))
+        finally:
+            store.close()
+
+    def setup_jobs(self) -> None:
+        self.scheduler.add_job(
+            self.run_group, CronTrigger(hour="0,6,12,18", minute=0),
+            args=["critical", {"critical"}],
+            id="fetch_critical", name="Critical sources (every 6h)", replace_existing=True,
+        )
+        self.scheduler.add_job(
+            self.run_group, CronTrigger(hour=9, minute=0),
+            args=["daily", {"high"}],
+            id="fetch_daily", name="High-priority sources (daily 09:00)", replace_existing=True,
+        )
+        self.scheduler.add_job(
+            self.run_group, CronTrigger(day_of_week="mon", hour=9, minute=0),
+            args=["weekly", {"medium", "low"}],
+            id="fetch_weekly", name="Remaining sources (Mondays 09:00)", replace_existing=True,
+        )
+        self.scheduler.add_job(
+            self.nightly_backup, CronTrigger(hour=23, minute=0),
+            id="nightly_backup", name="VACUUM INTO backup (nightly 23:00)",
+            replace_existing=True,
+        )
+        logger.info("jobs_scheduled", count=len(self.scheduler.get_jobs()),
+                    max_instances=1, coalesce=True, misfire_grace_time=GRACE_SECONDS,
+                    run_deadline_seconds=RUN_DEADLINE_SECONDS)
+
+    # -- lifecycle ---------------------------------------------------------
+
+    def start(self) -> None:
         self.setup_jobs()
-        self.scheduler.start()
-        print(f"\n[SUCCESS] Scheduler started - running in background")
-        print(f"  Press Ctrl+C to stop\n")
-    
-    def stop(self):
-        """Stop the scheduler"""
+        self.scheduler.start()  # blocks
+
+    def stop(self) -> None:
         self.scheduler.shutdown()
-        print(f"[INFO] Scheduler stopped")
-    
-    def list_jobs(self):
-        """List all scheduled jobs"""
-        jobs = self.scheduler.get_jobs()
-        
-        print(f"\n{'='*80}")
-        print(f"SCHEDULED JOBS ({len(jobs)} total)")
-        print(f"{'='*80}\n")
-        
-        for job in jobs:
-            print(f"  {job.name}")
-            print(f"    ID: {job.id}")
-            print(f"    Next run: {job.next_run_time}")
-            print()
+
+    def list_jobs(self) -> None:
+        self.setup_jobs()
+        for job in self.scheduler.get_jobs():
+            print(f"  {job.name}\n    id={job.id}  trigger={job.trigger}")
 
 
-# Standalone execution
-if __name__ == "__main__":
+def main() -> None:
     import sys
-    
+
+    configure_logging()
     scheduler = ComplianceScheduler()
-    
+
     if len(sys.argv) > 1 and sys.argv[1] == "list":
-        # Just list jobs
-        scheduler.setup_jobs()
         scheduler.list_jobs()
-    else:
-        # Run scheduler
+        return
+
+    try:
         scheduler.start()
-        
-        try:
-            # Keep running
-            asyncio.get_event_loop().run_forever()
-        except KeyboardInterrupt:
-            print("\n[INFO] Shutting down...")
-            scheduler.stop()
+    except (KeyboardInterrupt, SystemExit):
+        scheduler.stop()
+
+
+if __name__ == "__main__":
+    main()

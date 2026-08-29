@@ -21,6 +21,13 @@ except ImportError:
 import feedparser
 from pydantic import BaseModel, HttpUrl
 
+from seraphs.resilience import (
+    CONNECT_TIMEOUT,
+    MAX_PDF_PAGES,
+    READ_TIMEOUT,
+    USER_AGENT,
+    fetch_bytes,
+)
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -44,61 +51,57 @@ class FetchResult(BaseModel):
 def fetch_html(
     url: str,
     headers: Optional[Dict[str, str]] = None,
-    timeout: int = 30,
+    timeout: int = READ_TIMEOUT,
 ) -> FetchResult:
     """
-    Fetch HTML content from URL with TLS metadata capture.
-    
-    Security:
-    - Validates URL before fetching
-    - Enforces timeout
-    - Captures TLS info for later verification
-    
-    Args:
-        url: Target URL to fetch
-        headers: Optional custom headers
-        timeout: Request timeout in seconds
-        
-    Returns:
-        FetchResult with content and metadata
-        
+    Fetch HTML content from URL, under the Phase 3 fetch guards.
+
+    `timeout` is now the READ timeout only. The connect timeout is separate and
+    short: a single `timeout=30` means a server that completes the handshake and
+    then dribbles one byte every 29 seconds holds the worker open indefinitely,
+    which is exactly what an overloaded government site does.
+
+    `fetch_bytes` additionally enforces robots.txt, one request in flight per
+    host with a politeness delay, a global cap of four fetches, a 25 MB
+    streamed size limit, and rejection of WAF challenge pages served with
+    HTTP 200.
+
     Raises:
         ValueError: If URL is invalid
         requests.RequestException: If fetch fails
+        ContentTooLarge / ChallengePage / RobotsDisallowed: guard tripped
     """
     # Validate URL
     parsed = urlparse(url)
     if not parsed.scheme in ['http', 'https']:
         raise ValueError(f"Invalid URL scheme: {parsed.scheme}")
-    
-    # Default headers
-    if headers is None:
-        headers = {
-            'User-Agent': 'Seraphs-Bot/2.0 (Compliance Intelligence System)',
-        }
-    
+
     logger.info("fetching_html", url=url)
     start_time = time.time()
-    
+
     try:
-        response = requests.get(url, headers=headers, timeout=timeout)
-        response.raise_for_status()
-        
+        response, body = fetch_bytes(
+            url,
+            headers=headers or {'User-Agent': USER_AGENT},
+            connect_timeout=CONNECT_TIMEOUT,
+            read_timeout=timeout,
+        )
+
         fetch_time = time.time() - start_time
-        
+
         result = FetchResult(
             url=url,
             status_code=response.status_code,
-            content=response.content,
+            content=body,
             headers=dict(response.headers),
             content_type=response.headers.get('Content-Type', 'text/html'),
             encoding=response.encoding or 'utf-8',
             fetch_time=fetch_time,
         )
-        
-        logger.info("fetch_success", url=url, size=len(response.content), time=fetch_time)
+
+        logger.info("fetch_success", url=url, size=len(body), time=fetch_time)
         return result
-    
+
     except requests.RequestException as e:
         logger.error("fetch_failed", url=url, error=str(e))
         raise
@@ -110,30 +113,35 @@ def fetch_html(
 
 def fetch_pdf(url: str, timeout: int = 60) -> bytes:
     """
-    Download PDF file from URL.
-    
+    Download PDF file from URL, under the same guards as `fetch_html`.
+
+    The 25 MB streamed cap matters most here: `response.content` on a large
+    scanned circular reads the whole thing into memory before anyone can check
+    its size, and the OOM kill takes the entire run with it.
+
     Args:
         url: URL to PDF
-        timeout: Request timeout
-        
+        timeout: READ timeout in seconds (connect timeout is separate)
+
     Returns:
         PDF content as bytes
     """
     logger.info("fetching_pdf", url=url)
-    
-    response = requests.get(
+
+    _response, body = fetch_bytes(
         url,
-        headers={'User-Agent': 'Seraphs-Bot/2.0'},
-        timeout=timeout,
+        headers={'User-Agent': USER_AGENT},
+        connect_timeout=CONNECT_TIMEOUT,
+        read_timeout=timeout,
+        check_challenge=False,  # a PDF is not an HTML interstitial
     )
-    response.raise_for_status()
-    
+
     # Verify it's actually a PDF
-    if not response.content.startswith(b'%PDF'):
+    if not body.startswith(b'%PDF'):
         raise ValueError("Response is not a valid PDF")
-    
-    logger.info("pdf_fetched", url=url, size=len(response.content))
-    return response.content
+
+    logger.info("pdf_fetched", url=url, size=len(body))
+    return body
 
 
 # =============================================================================
@@ -156,13 +164,16 @@ def fetch_api(
     Returns:
         JSON response as dict
     """
-    headers = {'User-Agent': 'Seraphs-Bot/2.0'}
+    headers = {'User-Agent': USER_AGENT}
     if auth_token:
         headers['Authorization'] = f'Bearer {auth_token}'
-    
-    response = requests.get(endpoint, headers=headers, params=params, timeout=30)
+
+    response = requests.get(
+        endpoint, headers=headers, params=params,
+        timeout=(CONNECT_TIMEOUT, READ_TIMEOUT),
+    )
     response.raise_for_status()
-    
+
     return response.json()
 
 
@@ -181,9 +192,15 @@ def fetch_rss(feed_url: str) -> List[Dict]:
         List of feed items with title, link, published date
     """
     logger.info("fetching_rss", url=feed_url)
-    
-    feed = feedparser.parse(feed_url)
-    
+
+    # The bytes are fetched here rather than by feedparser. `feedparser.parse(url)`
+    # fetches through urllib with NO timeout at all -- a regulator's feed server
+    # that accepts the connection and then stalls hangs this worker until the
+    # process is killed. Fetching first also puts RSS behind the same robots,
+    # politeness and size guards as everything else.
+    _response, body = fetch_bytes(feed_url, check_challenge=False)
+    feed = feedparser.parse(body)
+
     items = []
     for entry in feed.entries:
         items.append({
@@ -201,34 +218,52 @@ def fetch_rss(feed_url: str) -> List[Dict]:
 # TOOL 5: extract_text_pdf
 # =============================================================================
 
-def extract_text_pdf(pdf_bytes: bytes) -> str:
+def extract_text_pdf(pdf_bytes: bytes, max_pages: int = MAX_PDF_PAGES) -> str:
     """
-    Extract text from PDF using PyPDF2.
-    
+    Extract text from PDF using PyPDF2, up to `max_pages`.
+
+    The cap is a CPU guard, not a memory one: PyPDF2 extraction is roughly
+    linear per page and a 4,000-page annual report would hold the single worker
+    for the length of the run window. Truncation is announced in the text and
+    logged, because a silently shortened document read as if it were whole is
+    the sort of thing that loses an obligation on page 300.
+
     Args:
         pdf_bytes: PDF content as bytes
-        
+        max_pages: Page ceiling
+
     Returns:
         Extracted text
     """
     import io
-    
+
     if not PYPDF2_AVAILABLE:
         raise ImportError("PyPDF2 not installed. Run: pip install PyPDF2")
-    
+
     logger.info("extracting_pdf_text", size=len(pdf_bytes))
-    
+
     pdf_file = io.BytesIO(pdf_bytes)
     pdf_reader = PyPDF2.PdfReader(pdf_file)
-    
+    total_pages = len(pdf_reader.pages)
+    truncated = total_pages > max_pages
+
     text_parts = []
-    for page_num, page in enumerate(pdf_reader.pages):
+    for page in pdf_reader.pages[:max_pages]:
         text = page.extract_text()
         text_parts.append(text)
-    
+
+    if truncated:
+        # Degrade capability, never truthfulness: the reader is told.
+        text_parts.append(
+            f"[TRUNCATED: {total_pages - max_pages} of {total_pages} pages not extracted "
+            f"(page cap {max_pages})]"
+        )
+        logger.warning("pdf_truncated", pages=total_pages, extracted=max_pages)
+
     full_text = '\n\n'.join(text_parts)
-    logger.info("pdf_text_extracted", pages=len(pdf_reader.pages), chars=len(full_text))
-    
+    logger.info("pdf_text_extracted", pages=min(total_pages, max_pages),
+                total_pages=total_pages, truncated=truncated, chars=len(full_text))
+
     return full_text
 
 
