@@ -1,3 +1,7 @@
+> **Status: plan, not a completion record.** Written before implementation.
+> Agents 2 and 3 were built. TLS-notary proofs described here were not.
+> See the status table in the root `README.md`.
+
 # Phase 2: Detailed Implementation Plan
 ## Authenticity & Oracle (Agent 2) + Diff/Change Classifier (Agent 3)
 

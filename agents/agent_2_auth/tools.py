@@ -5,7 +5,7 @@ Agent 2: Authenticity & Oracle - Simplified Tools (No structured logging)
 import hashlib
 import json
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, List
 from urllib.parse import urlparse
 import requests
@@ -22,7 +22,7 @@ def tls_proof(url: str, content_hash: str) -> Dict:
             "verified": True,
             "method": "ssl_verification",
             "url": url,
-            "timestamp": datetime.utcnow().isoformat() + "Z",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
             "status_code": response.status_code,
         }
     except Exception as e:
@@ -31,7 +31,7 @@ def tls_proof(url: str, content_hash: str) -> Dict:
             "verified": False,
             "url": url,
             "error": str(e),
-            "timestamp": datetime.utcnow().isoformat() + "Z"
+            "timestamp": datetime.now(timezone.utc).isoformat()
         }
 
 
@@ -42,7 +42,7 @@ def cert_chain_verify(url: str) -> Dict:
         return {
             "valid": True,
             "url": url,
-            "verified_at": datetime.utcnow().isoformat() + "Z"
+            "verified_at": datetime.now(timezone.utc).isoformat()
         }
     except Exception as e:
         return {
@@ -142,7 +142,7 @@ def store_proof_ipfs(proof: dict) -> str:
 
 def timestamp_proof(content: str) -> Dict:
     """Generate timestamp proof"""
-    timestamp = datetime.utcnow()
+    timestamp = datetime.now(timezone.utc)
     
     return {
         "content_hash": hashlib.sha256(content.encode()).hexdigest(),

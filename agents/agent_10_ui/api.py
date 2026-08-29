@@ -9,7 +9,7 @@ from fastapi.responses import JSONResponse
 from typing import Dict, List
 import json
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 
 app = FastAPI(title="Seraphs 2.0 API", version="2.0")
 
@@ -44,7 +44,7 @@ def get_system_status():
     return {
         "status": "running",
         "agents_operational": 12,
-        "last_fetch": datetime.utcnow().isoformat() + "Z",
+        "last_fetch": datetime.now(timezone.utc).isoformat(),
         "obligations_pending": 7,
         "hitl_queue": 0
     }
@@ -148,7 +148,7 @@ def health_check():
     """Health check endpoint"""
     return {
         "status": "healthy",
-        "timestamp": datetime.utcnow().isoformat() + "Z",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
         "agents": {
             "agent_1": "operational",
             "agent_2": "operational",

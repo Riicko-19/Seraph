@@ -4,9 +4,10 @@ Main agent for building and querying obligation graph.
 """
 
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, List
 from agents.agent_6_kg import tools
+from seraphs.models import SourceSpec
 
 
 class KnowledgeGraphAgent:
@@ -22,13 +23,20 @@ class KnowledgeGraphAgent:
         print("[INFO] Agent 6 initialized (Knowledge Graph)")
         print("  Graph: Neo4j (simulated for demo)")
     
-    def build_graph_from_debate_results(self, debate_results: List[Dict]) -> Dict:
+    def build_graph_from_debate_results(
+        self, debate_results: List[Dict], source: SourceSpec
+    ) -> Dict:
         """
         Build knowledge graph from Agent 5 MAAD debate results.
-        
+
         Args:
             debate_results: List of verified obligations from Agent 5
-            
+            source: The regulatory source the obligations came from. Required:
+                this used to be hardcoded to "Unknown Source" / example.com, so
+                every obligation in the graph pointed at the same fictional
+                node and provenance was unrecoverable. The data was never
+                plumbed in; this parameter is the plumbing.
+
         Returns:
             Graph building result with statistics
         """
@@ -91,14 +99,14 @@ class KnowledgeGraphAgent:
                     tools.link_obligation_to_entity(obl_node_id, entity_node_id)
                     relationships_created += 1
                 
-                # 3. Create Source node (if from Agent 5, extract source info)
-                source_name = "Unknown Source"  # Would come from original snapshot
-                
+                # 3. Create Source node
+                source_name = source.name
+
                 if source_name not in created_sources:
                     source_node_id = tools.create_source_node({
-                        "name": source_name,
-                        "id": "src_demo",
-                        "url": "https://example.com",
+                        "name": source.name,
+                        "id": source.id,
+                        "url": source.url,
                         "authority": "regulatory_body",
                         "jurisdiction": "India"
                     })
@@ -120,7 +128,7 @@ class KnowledgeGraphAgent:
         
         result = {
             "agent": "agent-6-kg",
-            "timestamp": datetime.utcnow().isoformat() + "Z",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
             "nodes_created": nodes_created,
             "total_nodes": stats.get("nodes", 0),
             "relationships_created": relationships_created,

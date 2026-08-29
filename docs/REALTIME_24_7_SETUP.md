@@ -1,3 +1,8 @@
+> **Status: aspirational.** The "Completed Agents (8)" list below is false.
+> Only Agents 1-3 have real implementations; 4-12 return canned data, so
+> running this 24/7 would produce fabricated compliance output. Do not deploy
+> from this guide. See the status table in the root `README.md`.
+
 # Seraphs 2.0 - Real-time 24/7 Monitoring Guide
 **Complete Setup for Continuous Regulatory Monitoring**
 

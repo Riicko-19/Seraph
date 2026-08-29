@@ -284,6 +284,32 @@ def list_links(html: str, base_url: str) -> List[str]:
 
 
 # =============================================================================
+# TOOL 7b: extract_text_html
+# =============================================================================
+
+def extract_text_html(html: str) -> str:
+    """Visible text from an HTML page, one block per line.
+
+    `Snapshot.text` for html sources used to be `normalize_text(html)` -- the
+    raw markup with its whitespace collapsed. Two consequences, both quiet:
+
+      * The extractor's character budget went on `<script>`, `<style>` and
+        navigation chrome instead of the regulation.
+      * `normalize_text()` collapses every run of whitespace to one space, so
+        the text was a SINGLE line and `text_diff()`'s line counts could never
+        exceed one added and one removed however much prose changed.
+
+    Line structure is preserved here rather than handed to `normalize_text()`,
+    because the line is the unit the diff works in.
+    """
+    soup = BeautifulSoup(html, 'lxml')
+    for tag in soup(['script', 'style', 'noscript']):
+        tag.decompose()
+    lines = (line.strip() for line in soup.get_text('\n').splitlines())
+    return "\n".join(line for line in lines if line)
+
+
+# =============================================================================
 # TOOL 8: normalize_text
 # =============================================================================
 
@@ -384,13 +410,9 @@ def capture_dom_tree(html: str) -> Dict:
 # TOOL 11-15: Storage & Version Detection
 # =============================================================================
 
-def store_ipfs(ipfs_client, content: str | bytes, filename: str) -> str:
-    """
-    Upload content to IPFS.
-    
-    (Wrapper around IPFSClient for use in agent)
-    """
-    return ipfs_client.add(content, filename)
+# store_ipfs() removed in Phase 1: zero callers, and IPFS is gone from the
+# ingest path. Raw bytes now go to a local blob named by their SHA-256
+# (`Store.write_blob`) -- same content addressing, no daemon.
 
 
 def detect_new_version(current_hash: str, last_hash: Optional[str]) -> bool:

@@ -4,7 +4,7 @@ Operational monitoring and observability.
 """
 
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, List
 import os
 
@@ -51,7 +51,7 @@ class AgentOpsMonitor:
     def monitor_llm_costs(self, model: str, tokens: Dict, cost: float):
         """Monitor LLM usage and costs"""
         entry = {
-            "timestamp": datetime.utcnow().isoformat() + "Z",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
             "model": model,
             "tokens_input": tokens.get("input", 0),
             "tokens_output": tokens.get("output", 0),
@@ -65,7 +65,7 @@ class AgentOpsMonitor:
     def generate_alerts(self, alert_type: str, message: str, severity: str = "INFO"):
         """Generate alerts for critical events"""
         alert = {
-            "timestamp": datetime.utcnow().isoformat() + "Z",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
             "type": alert_type,
             "message": message,
             "severity": severity
@@ -94,7 +94,7 @@ class AgentOpsMonitor:
         health = {
             "status": "healthy",
             "agents": {},
-            "timestamp": datetime.utcnow().isoformat() + "Z"
+            "timestamp": datetime.now(timezone.utc).isoformat()
         }
         
         for agent_id, stats in self.metrics["agents"].items():

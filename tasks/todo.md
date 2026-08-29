@@ -1,3 +1,7 @@
+> **Status: the `[x]` marks below are unreliable.** Many items are checked off
+> for work that was scaffolded or simulated rather than implemented. Treat this
+> as a backlog, not a record. See the status table in the root `README.md`.
+
 # Seraphs 2.0 - Multi-Agent Compliance Intelligence System
 ## Architecture & Implementation Plan
 
