@@ -26,6 +26,16 @@ blockchain = [
     "pycardano>=0.9.0",
 ]
 
+# Without this, setuptools' flat-layout auto-discovery walks the repo root,
+# finds `agents`, `config`, `schemas`, `seraphs`, `frontend` and `migrations`
+# side by side, and refuses to guess -- so `pip install -e .` fails outright.
+# It also fails any host that treats a root pyproject.toml as "build this",
+# which is how a Vercel build of the FRONTEND ended up trying to package the
+# backend. Name the packages explicitly.
+[tool.setuptools.packages.find]
+include = ["seraphs*", "agents*", "utils*", "schemas*"]
+exclude = ["tests*", "migrations*", "frontend*", "config*", "docs*", "blobs*"]
+
 [tool.setuptools.dynamic]
 dependencies = {file = ["requirements.txt"]}
 
