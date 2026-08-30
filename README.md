@@ -100,6 +100,62 @@ still runs; it degrades rather than fabricating.
 `SERAPHS_DB` overrides the database path for both the application and
 `alembic upgrade head`.
 
+## Deployment
+
+Two pieces deploy separately: the React frontend (Vercel) and the FastAPI
+backend (Render). They are joined by one environment variable.
+
+### Frontend on Vercel
+
+Import the repo and set **Root Directory** to `frontend`. `frontend/vercel.json`
+supplies the rest, including the SPA rewrite — without it every deep link
+(`/dashboard`, `/agent/4`) returns 404, because the router is client-side and
+Vercel would look for files that do not exist.
+
+Set one environment variable in the Vercel project:
+
+| Variable | Value |
+|---|---|
+| `VITE_API_URL` | the deployed backend origin, e.g. `https://seraphs-api.onrender.com` |
+
+Vite inlines this at **build** time, so changing it needs a redeploy, not a
+restart. With it unset in production the app calls its own origin and logs a
+warning — a true statement about an unconfigured deploy, rather than the
+previous behaviour of silently calling a hardcoded Railway host nobody owns.
+
+### Backend on Render
+
+`render.yaml` is a Blueprint — point Render at the repo and it reads it. Two
+details there are load-bearing:
+
+- **The disk.** The store is SQLite. Without the mounted disk the database sits
+  on ephemeral container storage and every redeploy starts from an empty
+  ledger, which looks exactly like a working deploy. This is why the blueprint
+  asks for a paid instance type.
+- **Migrations run before start.** `/ready` compares the applied Alembic
+  revision against head and returns 503 until they match, so the service would
+  otherwise stay alive and permanently not-ready.
+
+Set these secrets in the Render dashboard:
+
+| Variable | Value |
+|---|---|
+| `SERAPHS_CORS_ORIGINS` | your Vercel origin, e.g. `https://seraphs.vercel.app` |
+| `GOOGLE_API_KEY` | Gemini key; without it extraction marks results `DEGRADED` |
+
+Point the health check at `/ready`, not `/health` — `/health` only says the
+process is up, which stays true while the database is unusable.
+
+### Verifying a deploy
+
+```bash
+curl https://<backend>/ready          # {"status":"ready","applied":"...","head":"..."}
+curl https://<backend>/api/metrics    # zeros until a pipeline run happens
+```
+
+Zeros are the correct answer for a fresh deploy. Nothing is seeded, and no
+endpoint invents a number to look populated.
+
 ## Optional infrastructure
 
 None. `utils/event_bus.py` (Redis) and `utils/ipfs_client.py` (IPFS) are on

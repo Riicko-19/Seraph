@@ -1,0 +1,37 @@
+# Render blueprint for the Seraphs API.
+#
+# Two things here are load-bearing and easy to get wrong:
+#
+#   * The disk. The store is SQLite, so without a mounted disk the database
+#     lives on ephemeral container storage and every redeploy silently starts
+#     from an empty ledger -- which looks exactly like a working deploy.
+#     SERAPHS_DB points at the mount.
+#
+#   * Migrations run in preDeploy, not at import. /ready compares the applied
+#     revision against head and returns 503 until they match, so skipping this
+#     leaves the service alive but permanently not-ready.
+services:
+  - type: web
+    name: seraphs-api
+    runtime: python
+    plan: starter          # a disk requires a paid instance type
+    region: singapore
+    buildCommand: pip install -r requirements.txt
+    preDeployCommand: alembic upgrade head
+    # One worker on purpose. The load is 18 sources every 6 hours; a second
+    # worker buys nothing and puts two writers on one SQLite file.
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT --workers 1
+    healthCheckPath: /ready
+    disk:
+      name: seraphs-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.6
+      - key: SERAPHS_DB
+        value: /var/data/seraphs.db
+      - key: SERAPHS_CORS_ORIGINS
+        sync: false        # set to the deployed frontend origin
+      - key: GOOGLE_API_KEY
+        sync: false
