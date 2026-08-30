@@ -32,9 +32,12 @@ monitoring.log
 api.log
 
 # Data & Output
-*.json
-!config/*.json
+# NOT a blanket *.json. That rule silently hid frontend/vercel.json, and
+# package.json survived only by predating it -- gitignore does not apply to
+# already-tracked files, so the trap only springs on NEW config.
 live_monitoring_output.json
+agent5_output_test.json
+graph_visualization.json
 detailed_agent_output.log
 real_time_verification.log
 
