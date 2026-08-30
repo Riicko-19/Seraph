@@ -1,0 +1,21 @@
+# This project deploys the React frontend only. The FastAPI backend deploys to
+# Render via render.yaml. Excluding the Python tree stops Vercel detecting a
+# root pyproject.toml and trying to build the backend as a Python package.
+seraphs/
+agents/
+utils/
+schemas/
+migrations/
+tests/
+docs/
+tasks/
+blobs/
+pyproject.toml
+requirements.txt
+runtime.txt
+Procfile
+render.yaml
+alembic.ini
+main.py
+*.db
+.venv/
