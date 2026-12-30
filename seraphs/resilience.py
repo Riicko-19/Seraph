@@ -43,6 +43,7 @@ from urllib.parse import urlsplit, urlunsplit
 from urllib.robotparser import RobotFileParser
 
 import requests
+import urllib3
 
 from seraphs.models import BreakerState
 
@@ -61,6 +62,7 @@ BREAKER_COOLDOWN = timedelta(minutes=30)
 # -- fetch ---------------------------------------------------------------
 CONNECT_TIMEOUT = 5.0
 READ_TIMEOUT = 30.0
+TOTAL_TIMEOUT = 180.0    # whole body; READ_TIMEOUT only bounds the gap between bytes
 MAX_BYTES = 25 * 1024 * 1024
 MAX_PDF_PAGES = 200
 GLOBAL_FETCHES = 4
@@ -486,10 +488,24 @@ def fetch_bytes(
 
 def _read_capped(response: requests.Response, max_bytes: int, url: str) -> bytes:
     """Stream, and stop at the cap. `response.content` on a 2 GB PDF is an OOM
-    kill, and the process that dies takes the whole run with it."""
+    kill, and the process that dies takes the whole run with it.
+
+    `read1` returns whatever has arrived. `iter_content` blocks until its chunk
+    is full, so against a server sending a byte at a time no check in this loop
+    would ever run.
+    """
+    give_up_at = time.monotonic() + TOTAL_TIMEOUT
     chunks: list[bytes] = []
     total = 0
-    for chunk in response.iter_content(chunk_size=64 * 1024):
+    while True:
+        try:
+            chunk = response.raw.read1(64 * 1024, decode_content=True)
+        except urllib3.exceptions.HTTPError as exc:  # reading raw skips requests' translation
+            raise requests.ConnectionError(f"{url} failed mid-download: {exc}") from exc
+        if not chunk:
+            break
+        if time.monotonic() > give_up_at:
+            raise requests.Timeout(f"{url} still sending after {TOTAL_TIMEOUT:.0f}s")
         total += len(chunk)
         if total > max_bytes:
             raise ContentTooLarge(f"{url} exceeded {max_bytes} bytes; aborted mid-download")

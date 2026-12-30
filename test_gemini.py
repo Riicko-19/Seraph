@@ -13,38 +13,22 @@ print("TESTING GEMINI API")
 print("="*80 + "\n")
 
 api_key = os.getenv('GOOGLE_API_KEY')
-print(f"API Key: {api_key[:20]}... (loaded from .env)")
+print("API key loaded from .env" if api_key else "GOOGLE_API_KEY is not set")
 
 try:
-    import google.generativeai as genai
-    
-    # Configure Gemini
-    genai.configure(api_key=api_key)
-    
-    # Test with gemini-2.0-flash-exp (latest)
-    print(f"\nTesting Model: gemini-2.0-flash-exp")
-    model = genai.GenerativeModel('gemini-2.0-flash-exp')
-    
-    response = model.generate_content("Extract one obligation from this text: 'All banks must implement enhanced KYC by Dec 31, 2024.' Return as JSON with fields: text, deadline, type.")
-    
-    print(f"\n✅ Gemini API Working!")
-    print(f"\nResponse:")
-    print(response.text)
-    
-    print(f"\nUsage:")
-    print(f"  Input tokens: {response.usage_metadata.prompt_token_count}")
-    print(f"  Output tokens: {response.usage_metadata.candidates_token_count}")
-    
+    # The pipeline's own provider, so this tests the model and SDK it will use.
+    from seraphs.llm import GeminiProvider
+
+    result = GeminiProvider().complete(
+        "You extract obligations. Reply with JSON.",
+        "Extract one obligation from: 'All banks must implement enhanced KYC by Dec 31, 2024.' "
+        "Fields: text, deadline, type.",
+        2048, 0.1,
+    )
+    print(f"\nModel: {result.model}\nResponse:\n{result.text}")
+    print(f"Tokens: {result.tokens_in} in, {result.tokens_out} out, ${result.cost_usd:.5f}")
 except Exception as e:
-    print(f"\n❌ Error: {e}")
-    print("\nTrying fallback model: gemini-1.5-pro")
-    
-    try:
-        model = genai.GenerativeModel('gemini-1.5-pro')
-        response = model.generate_content("Say 'Gemini working' in 2 words")
-        print(f"✅ Fallback model working: {response.text}")
-    except Exception as e2:
-        print(f"❌ Fallback also failed: {e2}")
+    print(f"\nError: {type(e).__name__}: {e}")
 
 print("\n" + "="*80)
 print("Test Complete")

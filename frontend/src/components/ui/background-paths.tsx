@@ -48,11 +48,11 @@ function FloatingPaths({ position }: { position: number }) {
 }
 
 export function BackgroundPaths({
-    title = "Stored on Cardano blockchain",
-    subtitle = "The Future of Regulatory Compliance is Here",
+    title,
+    subtitle,
 }: {
-    title?: string;
-    subtitle?: string;
+    title: string;
+    subtitle: string;
 }) {
     const words = title.split(" ");
 

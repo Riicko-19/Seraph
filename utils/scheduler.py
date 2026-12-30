@@ -30,8 +30,10 @@ store is the validated view of it, and it names its rejections.
 
 from __future__ import annotations
 
+from apscheduler.schedulers.base import BaseScheduler
 from apscheduler.schedulers.blocking import BlockingScheduler
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 
 from seraphs.db import Store
 from seraphs.models import now_utc
@@ -46,6 +48,9 @@ logger = get_logger(__name__)
 # missed one, so running it is pure duplicated load.
 GRACE_SECONDS = 3 * 3600
 
+# How long an operator's replay waits before something acts on it.
+REPLAY_MINUTES = 5
+
 JOB_DEFAULTS = {
     "max_instances": 1,
     "coalesce": True,
@@ -59,12 +64,13 @@ class ComplianceScheduler:
     * critical sources: every 6 hours
     * high priority:    daily at 09:00
     * everything else:  Mondays at 09:00
+    * replays:          every 5 minutes, if any are waiting
     * backup:           nightly at 23:00
     """
 
-    def __init__(self, db_path: str | None = None):
+    def __init__(self, db_path: str | None = None, scheduler: BaseScheduler | None = None):
         self.db_path = db_path
-        self.scheduler = BlockingScheduler(job_defaults=JOB_DEFAULTS)
+        self.scheduler = scheduler or BlockingScheduler(job_defaults=JOB_DEFAULTS)
 
     # -- sources -----------------------------------------------------------
 
@@ -91,7 +97,19 @@ class ComplianceScheduler:
         if not source_ids:
             logger.warning("scheduled_run_empty", group=label)
             return
+        self._run(label, source_ids)
 
+    def run_replays(self) -> None:
+        """Run the sources whose dead letters an operator asked to replay."""
+        store = self._store()
+        try:
+            source_ids = store.pending_replays()
+        finally:
+            store.close()
+        if source_ids:
+            self._run("replay", source_ids)
+
+    def _run(self, label: str, source_ids: list[str]) -> None:
         run_id = f"run-{label}-{now_utc().strftime('%Y%m%d-%H%M%S')}"
         logger.info("scheduled_run_started", group=label, run_id=run_id,
                     sources=len(source_ids))
@@ -140,6 +158,10 @@ class ComplianceScheduler:
             id="fetch_weekly", name="Remaining sources (Mondays 09:00)", replace_existing=True,
         )
         self.scheduler.add_job(
+            self.run_replays, IntervalTrigger(minutes=REPLAY_MINUTES),
+            id="replays", name=f"Operator replays (every {REPLAY_MINUTES}m)", replace_existing=True,
+        )
+        self.scheduler.add_job(
             self.nightly_backup, CronTrigger(hour=23, minute=0),
             id="nightly_backup", name="VACUUM INTO backup (nightly 23:00)",
             replace_existing=True,
@@ -152,10 +174,10 @@ class ComplianceScheduler:
 
     def start(self) -> None:
         self.setup_jobs()
-        self.scheduler.start()  # blocks
+        self.scheduler.start()  # blocks, unless given a BackgroundScheduler
 
-    def stop(self) -> None:
-        self.scheduler.shutdown()
+    def stop(self, wait: bool = True) -> None:
+        self.scheduler.shutdown(wait=wait)
 
     def list_jobs(self) -> None:
         self.setup_jobs()
@@ -166,6 +188,9 @@ class ComplianceScheduler:
 def main() -> None:
     import sys
 
+    from dotenv import load_dotenv
+
+    load_dotenv()
     configure_logging()
     scheduler = ComplianceScheduler()
 

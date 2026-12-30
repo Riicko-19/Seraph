@@ -36,15 +36,20 @@ the restart loop is worse than the deploy.
 from __future__ import annotations
 
 import os
+import secrets
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Annotated, Any, Optional
 
-from fastapi import FastAPI, HTTPException, Response
+from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, HTTPException, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from seraphs import metrics as prom
 from seraphs.db import Store
+
+load_dotenv()
 
 # =============================================================================
 # What actually exists
@@ -126,9 +131,22 @@ async def lifespan(app: FastAPI):
     refusing traffic against one.
     """
     app.state.store = Store(create=False)
+    scheduler = None
+    if os.getenv("ENABLE_SCHEDULER", "").lower() == "true":
+        # In this process because the database is SQLite on a disk only one
+        # service can mount, so a separate worker could not reach it. Needs
+        # exactly one web worker, or every job runs once per worker.
+        from apscheduler.schedulers.background import BackgroundScheduler
+
+        from utils.scheduler import JOB_DEFAULTS, ComplianceScheduler
+
+        scheduler = ComplianceScheduler(scheduler=BackgroundScheduler(job_defaults=JOB_DEFAULTS))
+        scheduler.start()
     try:
         yield
     finally:
+        if scheduler is not None:
+            scheduler.stop(wait=False)
         app.state.store.close()
 
 
@@ -146,6 +164,24 @@ app.add_middleware(
 
 def store() -> Store:
     return app.state.store
+
+
+# SQLite reads LIMIT -1 as "no limit", and an int past 64 bits is a 500.
+Limit = Annotated[int, Query(ge=1, le=500)]
+
+
+def require_admin(
+    credentials: Annotated[Optional[HTTPAuthorizationCredentials],
+                           Depends(HTTPBearer(auto_error=False))],
+) -> None:
+    """`Authorization: Bearer $SERAPHS_ADMIN_TOKEN`. Closed when none is set: a
+    deployment that forgot the variable must not be an open one."""
+    expected = os.getenv("SERAPHS_ADMIN_TOKEN", "")
+    if not expected:
+        raise HTTPException(503, "admin endpoints are disabled: SERAPHS_ADMIN_TOKEN is not set")
+    supplied = credentials.credentials if credentials else ""
+    if not secrets.compare_digest(supplied.encode(), expected.encode()):
+        raise HTTPException(401, "invalid admin token", headers={"WWW-Authenticate": "Bearer"})
 
 
 # =============================================================================
@@ -196,12 +232,10 @@ def ready() -> JSONResponse:
 def prometheus_metrics() -> Response:
     """Prometheus exposition.
 
-    One caveat worth stating rather than hiding: `prometheus_client` counters
-    live in the process that incremented them, and the pipeline runs in a
-    different process from this one. `fetch_total`, `llm_calls_total` and
-    `llm_cost_usd_total` scraped here therefore describe the WEB process, which
-    fetches nothing -- they are not the pipeline's totals. The ledger is, and
-    /admin/runs serves it. `work_items_by_state` is refreshed from the database
+    `prometheus_client` counters live in the process that incremented them. With
+    ENABLE_SCHEDULER=true the pipeline runs in this process and they are its
+    totals since start; runs launched from the command line are not included.
+    The ledger has every run, and /api/runs serves it. `work_items_by_state` is refreshed from the database
     on every scrape below, so at least that gauge is true wherever it is read.
     """
     store().work_item_counts()
@@ -219,8 +253,8 @@ def root() -> dict[str, Any]:
         "service": "seraphs",
         "endpoints": [
             "/health", "/ready", "/metrics",
-            "/api/health", "/api/metrics", "/api/sources", "/api/obligations",
-            "/admin/runs", "/admin/dead-letters", "/admin/replay/{id}",
+            "/api/health", "/api/metrics", "/api/sources", "/api/obligations", "/api/runs",
+            "/admin/dead-letters", "/admin/replay/{id}",
         ],
     }
 
@@ -283,7 +317,7 @@ def api_sources() -> dict[str, Any]:
 
 
 @app.get("/api/obligations")
-def api_obligations(limit: int = 100) -> dict[str, Any]:
+def api_obligations(limit: Limit = 100) -> dict[str, Any]:
     """Obligations with provenance.
 
     `produced_by` names the model that wrote each one and `degraded` says
@@ -312,21 +346,22 @@ def api_obligations(limit: int = 100) -> dict[str, Any]:
 # Operator endpoints
 # =============================================================================
 
-@app.get("/admin/runs")
-def admin_runs(limit: int = 20) -> dict[str, Any]:
+@app.get("/api/runs")
+def runs(limit: Limit = 20) -> dict[str, Any]:
     """Recent runs with per-stage ledger outcome and fabrication rate."""
     return {"runs": store().recent_runs(limit=limit)}
 
 
-@app.get("/admin/dead-letters")
-def admin_dead_letters(limit: int = 100, unreplayed_only: bool = False) -> dict[str, Any]:
+@app.get("/admin/dead-letters", dependencies=[Depends(require_admin)])
+def admin_dead_letters(limit: Limit = 100, unreplayed_only: bool = False) -> dict[str, Any]:
     rows = store().dead_letter_rows(limit=limit, unreplayed_only=unreplayed_only)
     return {"dead_letters": rows, "returned": len(rows)}
 
 
-@app.post("/admin/replay/{dead_letter_id}")
+@app.post("/admin/replay/{dead_letter_id}", dependencies=[Depends(require_admin)])
 def admin_replay(dead_letter_id: int) -> dict[str, Any]:
-    """Re-enqueue the work a dead letter records.
+    """Re-enqueue the work a dead letter records. The scheduler picks it up
+    within `REPLAY_MINUTES`; so does any other run that covers the source.
 
     404 when there is no such letter, 409 when it has no `source_id` and there
     is therefore nothing identifiable to replay -- the store raises for both,

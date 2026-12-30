@@ -6,7 +6,7 @@ import {
 } from 'lucide-react';
 
 const agents = [
-    { id: 1, name: 'Discovery & Ingestion', icon: Database, desc: 'Monitors 20+ regulatory sources in real-time', color: '#3B82F6' },
+    { id: 1, name: 'Discovery & Ingestion', icon: Database, desc: 'Fetches regulator pages on a schedule', color: '#3B82F6' },
     { id: 2, name: 'Authenticity Oracle', icon: Shield, desc: 'Verifies document authenticity and integrity', color: '#8B5CF6' },
     { id: 3, name: 'Diff & Change Classifier', icon: GitCompare, desc: 'Classifies document changes and diffs', color: '#EC4899' },
     { id: 4, name: 'Legal Intelligence LLM', icon: Brain, desc: 'Extracts obligations using AI', color: '#F59E0B' },

@@ -14,7 +14,8 @@ httpx>=0.27
 beautifulsoup4>=4.12
 lxml>=5.2            # BeautifulSoup(html, 'lxml') parser backend
 feedparser>=6.0
-PyPDF2>=3.0
+urllib3>=2.3         # HTTPResponse.read1, used by the download guard
+pypdf>=6.0
 
 # --- Storage ---
 # redis / ipfshttpclient removed in Phase 1: nothing imports utils/event_bus.py
@@ -33,7 +34,7 @@ fastapi>=0.110
 uvicorn[standard]>=0.29
 
 # --- LLM (primary provider; openai/anthropic are optional lazy imports) ---
-google-generativeai>=0.5
+google-genai>=1.0
 
 # --- Numerics ---
 numpy>=1.26          # utils/semantic_similarity.py imports at module level

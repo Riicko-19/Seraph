@@ -59,8 +59,8 @@ class LLMOutputInvalid(LLMError):
 # stale rate means a wrong ceiling -- never wrong pipeline output. Verify
 # against current provider pricing when you set a real budget.
 PRICING: dict[str, tuple[float, float]] = {
-    "gemini-2.0-flash": (0.10, 0.40),
-    "gemini-1.5-pro": (1.25, 5.00),
+    "gemini-3.8-flash": (1.50, 7.50),   # rate from 2027-01-01; half that before
+    "gemini-3.5-flash-lite": (0.30, 2.50),
     "claude-sonnet-5": (3.00, 15.00),
     "claude-haiku-4-5-20251001": (1.00, 5.00),
     "gpt-4o": (2.50, 10.00),
@@ -119,28 +119,29 @@ class GeminiProvider:
     name = "gemini"
 
     def __init__(self, model: str | None = None, api_key: str | None = None):
-        import google.generativeai as genai  # raises ImportError if absent
+        from google import genai  # raises ImportError if absent
 
         key = api_key or os.getenv("GOOGLE_API_KEY")
         if not key:
             raise LLMUnavailable("GOOGLE_API_KEY not set")
-        genai.configure(api_key=key)
-        self._genai = genai
-        self.model = model or os.getenv("LLM_PRIMARY_MODEL", "gemini-2.0-flash")
+        self._client = genai.Client(api_key=key)
+        self.model = model or os.getenv("LLM_PRIMARY_MODEL") or "gemini-3.8-flash"
 
     def complete(self, system: str, user: str, max_tokens: int, temperature: float) -> Completion:
-        model = self._genai.GenerativeModel(
-            model_name=self.model,
-            generation_config={"temperature": temperature, "max_output_tokens": max_tokens},
-            system_instruction=system,
-        )
-        resp = model.generate_content(user)
-        usage = getattr(resp, "usage_metadata", None)
-        return Completion(
-            text=resp.text,
+        resp = self._client.models.generate_content(
             model=self.model,
-            tokens_in=getattr(usage, "prompt_token_count", 0) if usage else 0,
-            tokens_out=getattr(usage, "candidates_token_count", 0) if usage else 0,
+            contents=user,
+            config={"system_instruction": system, "temperature": temperature,
+                    "max_output_tokens": max_tokens},
+        )
+        usage = resp.usage_metadata
+        return Completion(
+            text=resp.text or "",  # None when blocked; "" then fails validation
+            model=self.model,
+            tokens_in=(usage and usage.prompt_token_count) or 0,
+            # Thinking tokens are billed as output but reported separately.
+            tokens_out=((usage and usage.candidates_token_count) or 0)
+            + ((usage and usage.thoughts_token_count) or 0),
         )
 
 
@@ -306,9 +307,14 @@ class LLMClient:
         """
         key = self._cache_key(system, user, schema)
         if key in self.cache:
+            # The model that wrote the answer is stored with it. Reporting
+            # "cache:cache" lost the provenance every obligation row promises.
+            entry = json.loads(self.cache[key])
+            if entry.keys() != {"provider", "model", "output"}:  # pre-provenance row
+                entry = {"provider": "cache", "model": "unknown", "output": entry}
             return (
-                schema.model_validate_json(self.cache[key]),
-                CallMeta("cache", "cache", 0.0, cache_hit=True, attempts=0),
+                schema.model_validate(entry["output"]),
+                CallMeta(entry["provider"], entry["model"], 0.0, cache_hit=True, attempts=0),
             )
 
         if not self.providers:
@@ -354,7 +360,10 @@ class LLMClient:
                         continue
                     break  # this provider cannot comply -- try the next one
 
-                self.cache[key] = model_obj.model_dump_json()
+                self.cache[key] = json.dumps({
+                    "provider": provider.name, "model": completion.model,
+                    "output": model_obj.model_dump(mode="json"),
+                })
                 return model_obj, CallMeta(
                     provider=provider.name,
                     model=completion.model,

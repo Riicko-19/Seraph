@@ -95,7 +95,7 @@ export const Home = () => {
     // that no longer exist, timestamped with arithmetic on the clock.
     const fetchActivities = async () => {
         try {
-            const response = await fetch(`${API_URL}/admin/runs?limit=5`);
+            const response = await fetch(`${API_URL}/api/runs?limit=5`);
             const data = await response.json();
             setActivities((data.runs || []).map((run: any) => ({
                 time: run.started_at ? new Date(run.started_at).toLocaleString() : 'not started',
