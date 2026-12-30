@@ -22,7 +22,7 @@ export const Agent11 = () => {
         </div>
       </div>
       <div className="max-w-7xl mx-auto px-6 py-16">
-        <NotShipped kind="not_implemented" reason="The AgentOps code is on disk but is not wired into the pipeline. Real instrumentation is the Prometheus endpoint at /metrics and the run ledger at /admin/runs." />
+        <NotShipped kind="not_implemented" reason="The AgentOps code is on disk but is not wired into the pipeline. Real instrumentation is the Prometheus endpoint at /metrics and the run ledger at /api/runs." />
         <div className="mb-12 p-8 bg-gradient-to-r from-purple-900/30 to-pink-900/30 border border-purple-500/30 rounded-2xl">
           <h2 className="text-2xl font-bold mb-4 text-purple-400">🌍 Global Novelty</h2>
           <p className="text-gray-300 text-lg leading-relaxed mb-4">

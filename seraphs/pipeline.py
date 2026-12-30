@@ -75,12 +75,11 @@ from utils.logger import get_logger
 
 logger = get_logger(__name__)
 
-# The extractor sees at most this much text, and `verify_evidence()` checks
-# quotes against exactly the same slice -- so truncation can never turn a
-# genuine quote into a "fabricated" one.
-# ponytail: flat cap. If regulators start publishing documents where the
-# obligations live past 20k chars, chunk per section and extract per chunk.
-MAX_EXTRACT_CHARS = 20_000
+# Characters per extraction call. Longer documents are read in several calls,
+# never truncated. The overlap means a sentence straddling a cut is whole in at
+# least one chunk; the duplicate it can produce is dropped by save_obligations().
+CHUNK_CHARS = 20_000
+CHUNK_OVERLAP = 500
 
 # Attempts spent on one source WITHIN a run. Lower than `resilience.MAX_ATTEMPTS`
 # on purpose: the schedule already retries everything every six hours, so the
@@ -116,6 +115,7 @@ class SourceOutcome:
     severity: str = Severity.NONE.value
     obligations: int = 0
     rejected: int = 0
+    verified: int = 0  # citations that checked out, including ones already stored
     degraded_stages: list[str] = field(default_factory=list)
     error: Optional[str] = None
     # Set when the source was never attempted: breaker open, or the run ran out
@@ -130,13 +130,14 @@ class RunResult:
     outcomes: list[SourceOutcome] = field(default_factory=list)
     kept: int = 0
     rejected: int = 0
+    verified: int = 0
     cost_usd: float = 0.0
 
     @property
     def fabrication_rate(self) -> Optional[float]:
         """Share of extracted obligations whose quote was not in the source.
         None when nothing was extracted -- 0.0 would claim a clean run."""
-        total = self.kept + self.rejected
+        total = self.verified + self.rejected
         return self.rejected / total if total else None
 
     @property
@@ -181,6 +182,19 @@ def _added_removed(previous_text: str, current_text: str) -> tuple[str, str]:
     added = [l[1:] for l in diff if l.startswith("+") and not l.startswith("+++")]
     removed = [l[1:] for l in diff if l.startswith("-") and not l.startswith("---")]
     return "\n".join(added), "\n".join(removed)
+
+
+def _chunks(text: str, size: int = CHUNK_CHARS, overlap: int = CHUNK_OVERLAP) -> Iterator[str]:
+    """Overlapping slices covering all of `text`, cut at a line or sentence end
+    when there is one in the second half of the slice."""
+    start = 0
+    while len(text) - start > size:
+        window = text[start:start + size]
+        cut = max(window.rfind("\n"), window.rfind(". ") + 1)
+        cut = cut if cut > size // 2 else size
+        yield window[:cut]
+        start += cut - overlap
+    yield text[start:]
 
 
 def _provider_chain(client: LLMClient) -> str:
@@ -242,7 +256,8 @@ def _sleep_within(deadline: Deadline):
 
 
 def _record_source_failure(
-    store: Store, run_id: str, spec: SourceSpec, outcome: SourceOutcome, exc: BaseException
+    store: Store, run_id: str, spec: SourceSpec, outcome: SourceOutcome, exc: BaseException,
+    stage: Stage = Stage.INGEST,
 ) -> None:
     """One source's run ended badly. Classify it, park it in the right state,
     and leave a replayable record.
@@ -260,14 +275,14 @@ def _record_source_failure(
     outcome.error, outcome.fault = error, fault.value
 
     store.checkpoint(
-        Stage.INGEST, outcome.state, run_id=run_id, source_id=spec.id, error=error,
+        stage, outcome.state, run_id=run_id, source_id=spec.id, error=error,
         retry_at=None if quarantined else now_utc(),
     )
     store.dead_letter(
-        Stage.INGEST, error, traceback=traceback.format_exc(), run_id=run_id,
-        source_id=spec.id, fault=fault.value, payload_ref=spec.url,
+        stage, error, traceback=traceback.format_exc(), run_id=run_id,
+        source_id=spec.id, fault=fault.value, payload_ref=outcome.snapshot_id or spec.url,
     )
-    logger.error("source_failed", source_id=spec.id, fault=fault.value,
+    logger.error("source_failed", source_id=spec.id, stage=stage.value, fault=fault.value,
                  quarantined=quarantined, error=error)
 
 
@@ -349,7 +364,7 @@ def _auth(store: Store, auth: AuthenticityAgent, snapshot: Snapshot, run_id: str
 def _diff(
     store: Store, diff: DiffAgent, snapshot: Snapshot, run_id: str,
     client: LLMClient, outcome: SourceOutcome,
-) -> tuple[ChangeAnalysis, str, str]:
+) -> ChangeAnalysis:
     """Deterministic diff, then a model judgement on whether it matters.
 
     The line-count heuristic in `agent_3.tools.classify_change_severity()`
@@ -368,7 +383,7 @@ def _diff(
     if not analysis.change_detected:
         store.checkpoint(Stage.DIFF, WorkState.DONE, run_id=run_id,
                          source_id=snapshot.source_id, snapshot_id=snapshot.snapshot_id)
-        return analysis, added, removed
+        return analysis
 
     try:
         with _leased(store, Stage.DIFF, run_id=run_id, source_id=snapshot.source_id):
@@ -391,7 +406,7 @@ def _diff(
         logger.warning("diff_degraded", source_id=snapshot.source_id, error=str(exc),
                        providers=_provider_chain(client),
                        fallback_severity=analysis.severity.value)
-        return analysis, added, removed
+        return analysis
 
     analysis = analysis.model_copy(update={
         "severity": _SEVERITY[verdict.severity],
@@ -402,12 +417,11 @@ def _diff(
                      source_id=snapshot.source_id, snapshot_id=snapshot.snapshot_id)
     logger.info("diff_assessed", source_id=snapshot.source_id, significant=verdict.significant,
                 severity=verdict.severity, provider=meta.provider, cost_usd=meta.cost_usd)
-    return analysis, added, removed
+    return analysis
 
 
 def _extract(
-    store: Store, snapshot: Snapshot, analysis: ChangeAnalysis, added: str,
-    run_id: str, client: LLMClient, outcome: SourceOutcome,
+    store: Store, snapshot: Snapshot, run_id: str, client: LLMClient, outcome: SourceOutcome,
 ) -> float:
     """Extract obligations from the document, verify every citation, persist both sides.
 
@@ -420,23 +434,27 @@ def _extract(
         logger.info("stage_resumed", stage=Stage.EXTRACT.value, source_id=snapshot.source_id)
         return 0.0
 
-    if not (analysis.change_detected or analysis.is_first_fetch):
+    if store.extraction_done(snapshot.snapshot_id):
         store.checkpoint(Stage.EXTRACT, WorkState.DONE, run_id=run_id,
                          source_id=snapshot.source_id, snapshot_id=snapshot.snapshot_id)
-        logger.info("extract_skipped", source_id=snapshot.source_id, reason="no change")
+        logger.info("extract_skipped", source_id=snapshot.source_id, reason="already extracted")
         return 0.0
 
-    text = snapshot.text[:MAX_EXTRACT_CHARS]
-    context = ", ".join(analysis.change_types) or "content"
-    if added:
-        context += f" | newly added text:\n{added[:2000]}"
-
+    cost = 0.0
     try:
         with _leased(store, Stage.EXTRACT, run_id=run_id, source_id=snapshot.source_id):
-            report, meta = extract_obligations(
-                text=text, source=snapshot.source, client=client, change_type=context
-            )
-        _record_llm(meta)
+            # All chunks or nothing: a partial result marked DONE would never be
+            # finished. Completed chunks are cached, so a retry pays only for
+            # the ones that are left.
+            results = []
+            for chunk in _chunks(snapshot.text):
+                results.append(extract_obligations(
+                    # Nothing run-specific in here: the prompt is the cache key,
+                    # and a retry must hit the chunks already paid for.
+                    text=chunk, source=snapshot.source, client=client
+                ))
+                _record_llm(results[-1][1])
+                cost += results[-1][1].cost_usd
     except (LLMError, ValueError) as exc:
         # ValueError: extract_obligations() refuses empty input rather than
         # letting a stage report success on nothing.
@@ -455,10 +473,11 @@ def _extract(
         )
         logger.warning("extract_degraded", source_id=snapshot.source_id, error=str(exc),
                        providers=_provider_chain(client), obligations_written=0)
-        return 0.0
+        return cost  # chunks before the failure were still paid for
 
-    produced_by = f"{meta.provider}:{meta.model}"
-    store.save_obligations(
+    kept = [(o, f"{meta.provider}:{meta.model}") for report, meta in results for o in report.kept]
+    rejected = [r for report, _ in results for r in report.rejected]
+    written = store.save_obligations(
         ObligationRecord(
             snapshot_id=snapshot.snapshot_id,
             text=o.text,
@@ -470,14 +489,14 @@ def _extract(
             degraded=False,        # only a model ever writes one of these
             deadline=o.deadline,
         )
-        for o in report.kept
+        for o, produced_by in kept
     )
 
     # A rejected quote is a fabrication event. Dropping it silently would make
     # a model that invents citations indistinguishable from one that does not,
     # so each one is kept whole in `dead_letters` and counted into the run's
     # fabrication_rate.
-    for obligation, reason in report.rejected:
+    for obligation, reason in rejected:
         store.dead_letter(
             Stage.EXTRACT, f"rejected citation ({reason}): {obligation.text!r}",
             run_id=run_id, payload_ref=snapshot.snapshot_id,
@@ -486,14 +505,14 @@ def _extract(
             source_id=snapshot.source_id, fault="fabrication",
         )
 
-    outcome.obligations = len(report.kept)
-    outcome.rejected = len(report.rejected)
+    outcome.obligations = written
+    outcome.rejected = len(rejected)
+    outcome.verified = len(kept)
     store.checkpoint(Stage.EXTRACT, WorkState.DONE, run_id=run_id,
                      source_id=snapshot.source_id, snapshot_id=snapshot.snapshot_id)
-    logger.info("extract_complete", source_id=snapshot.source_id, kept=len(report.kept),
-                rejected=len(report.rejected), fabrication_rate=report.fabrication_rate,
-                produced_by=produced_by, cost_usd=meta.cost_usd)
-    return meta.cost_usd
+    logger.info("extract_complete", source_id=snapshot.source_id, kept=len(kept),
+                new=written, rejected=len(rejected), chunks=len(results), cost_usd=cost)
+    return cost
 
 
 # =============================================================================
@@ -526,7 +545,7 @@ def run_pipeline(
       ledger that says so, rather than overlapping the next scheduled run.
     """
     if client is None:
-        client = LLMClient(cache=store.llm_cache())
+        client = LLMClient(cache=store.llm_cache(), budget=store.llm_budget())
     deadline = deadline or Deadline()
 
     structlog.contextvars.bind_contextvars(run_id=run_id)
@@ -577,28 +596,34 @@ def run_pipeline(
             result.outcomes.append(outcome)
             continue
 
+        stage = Stage.INGEST  # what to blame if the next line raises
         try:
             snapshot = _ingest(store, ingest, spec, run_id, deadline)
             outcome.snapshot_id = snapshot.snapshot_id
             outcome.changed = snapshot.changed
 
+            stage = Stage.AUTH
             _auth(store, auth, snapshot, run_id)
 
-            analysis, added, _removed = _diff(store, diff, snapshot, run_id, client, outcome)
+            stage = Stage.DIFF
+            analysis = _diff(store, diff, snapshot, run_id, client, outcome)
             outcome.severity = analysis.severity.value
             if outcome.degraded_stages:
                 outcome.state = WorkState.DEGRADED
 
+            stage = Stage.EXTRACT
             result.cost_usd += _extract(
-                store, snapshot, analysis, added, run_id, client, outcome
+                store, snapshot, run_id, client, outcome
             )
         except Exception as exc:
             # Anything the stages did not classify: fetch failure, parse
             # failure, a bug. One source, one dead letter, run continues.
-            _record_source_failure(store, run_id, spec, outcome, exc)
+            _record_source_failure(store, run_id, spec, outcome, exc, stage)
 
         result.kept += outcome.obligations
         result.rejected += outcome.rejected
+        result.verified += outcome.verified
+        store.settle_source(source_id, run_id=run_id, state=outcome.state, error=outcome.error)
         result.outcomes.append(outcome)
 
     store.work_item_counts()  # refresh the ledger gauges
@@ -624,8 +649,11 @@ def run_pipeline(
 
 
 def main(argv: Optional[list[str]] = None) -> RunResult:
+    from dotenv import load_dotenv
+
     from utils.logger import configure_logging
 
+    load_dotenv()
     configure_logging()
     argv = list(sys.argv[1:] if argv is None else argv)
 

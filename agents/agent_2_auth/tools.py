@@ -38,6 +38,11 @@ def tls_proof(url: str, content_hash: str) -> Dict:
     """Generate TLS proof (simplified for MVP)"""
     print(f"[INFO] Generating TLS proof for: {url}")
 
+    if urlparse(url).scheme != "https":
+        # The probe succeeds over plain http; there is just no TLS in it.
+        return {"verified": False, "url": url, "error": "not https",
+                "timestamp": datetime.now(timezone.utc).isoformat()}
+
     try:
         return {
             "verified": True,
@@ -58,6 +63,8 @@ def tls_proof(url: str, content_hash: str) -> Dict:
 
 def cert_chain_verify(url: str) -> Dict:
     """Verify SSL certificate"""
+    if urlparse(url).scheme != "https":
+        return {"valid": False, "url": url, "error": "not https"}
     try:
         _tls_probe(url)
         return {
@@ -166,9 +173,9 @@ def _consensus_text(body: bytes, content_type: str) -> str:
     so a mismatch here means the CONTENT changed -- not that a session cookie
     or a ViewState blob did.
     """
-    from agents.agent_1_ingestion.tools import extract_text_html
+    from agents.agent_1_ingestion.tools import detect_encoding, extract_text_html
 
-    text = body.decode("utf-8", errors="replace")
+    text = body.decode(detect_encoding(body, content_type), errors="replace")
     if "html" in content_type.lower() or text.lstrip()[:200].lower().startswith(("<!doctype", "<html")):
         text = extract_text_html(text)
     return re.sub(r"\s+", " ", text).strip().casefold()
@@ -247,10 +254,14 @@ def domain_authenticity_check(domain: str) -> Dict:
     """Check domain authenticity"""
     KNOWN_LEGITIMATE = {
         'rbi.org.in', 'sebi.gov.in', 'sec.gov', 'mas.gov.sg',
-        'fca.org.uk', 'federalregister.gov', 'dea.gov.in'
+        'fca.org.uk', 'federalregister.gov', 'dea.gov.in',
+        'europa.eu', 'hkma.gov.hk', 'fsa.go.jp', 'fatf-gafi.org',
+        'pfrda.org.in', 'cert-in.org.in',
     }
-    
-    if domain in KNOWN_LEGITIMATE:
+
+    # Every configured source is on a subdomain ("www.rbi.org.in"), so an exact
+    # match never matched. The leading dot keeps "evilrbi.org.in" out.
+    if any(domain == d or domain.endswith('.' + d) for d in KNOWN_LEGITIMATE):
         risk_score = 0.0
         flags = ["known_legitimate"]
     elif domain.endswith('.gov') or domain.endswith('.gov.in'):

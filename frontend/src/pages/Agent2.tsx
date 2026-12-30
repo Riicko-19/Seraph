@@ -1,6 +1,6 @@
 import { motion } from 'framer-motion';
 import { useNavigate } from 'react-router-dom';
-import { Shield, ArrowLeft, CheckCircle, AlertTriangle, Lock, FileCheck } from 'lucide-react';
+import { Shield, ArrowLeft, AlertTriangle, Lock, FileCheck } from 'lucide-react';
 import { Card } from '../components/ui/card';
 
 export const Agent2 = () => {
@@ -86,36 +86,8 @@ export const Agent2 = () => {
           {/* Right Column - Stats */}
           <div className="space-y-6">
             <Card className="bg-gray-800/50 border-gray-700 p-6">
-              <h3 className="text-xl font-semibold mb-4 flex items-center gap-2">
-                <CheckCircle className="w-5 h-5 text-green-500" />
-                Verification Stats
-              </h3>
-              <div className="space-y-4">
-                <div>
-                  <div className="flex justify-between mb-2">
-                    <span className="text-gray-400">Documents Verified</span>
-                    <span className="font-bold">1,247</span>
-                  </div>
-                  <div className="w-full bg-gray-700 rounded-full h-2">
-                    <div className="bg-purple-500 h-2 rounded-full" style={{ width: '95%' }} />
-                  </div>
-                </div>
-                <div>
-                  <div className="flex justify-between mb-2">
-                    <span className="text-gray-400">Authenticity Score</span>
-                    <span className="font-bold text-green-400">98.5%</span>
-                  </div>
-                  <div className="w-full bg-gray-700 rounded-full h-2">
-                    <div className="bg-green-500 h-2 rounded-full" style={{ width: '98.5%' }} />
-                  </div>
-                </div>
-                <div>
-                  <div className="flex justify-between mb-2">
-                    <span className="text-gray-400">Tamper Attempts Detected</span>
-                    <span className="font-bold text-red-400">3</span>
-                  </div>
-                </div>
-              </div>
+              <h3 className="text-xl font-semibold mb-4">Verification results</h3>
+              <p className="text-gray-400">Each check is written to the run log. Totals are not stored yet, so none are shown here.</p>
             </Card>
 
             <Card className="bg-gray-800/50 border-gray-700 p-6">

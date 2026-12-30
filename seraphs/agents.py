@@ -193,6 +193,9 @@ def extract_obligations(
         system=EXTRACT_SYSTEM,
         user=f"SOURCE: {source}\nCHANGE TYPE: {change_type}\n\nTEXT:\n{text}",
         schema=ObligationSet,
+        # A dense chunk quotes most of itself back, and thinking tokens count
+        # too. Hitting the cap truncates the JSON and loses the whole chunk.
+        max_tokens=16_384,
     )
 
     if not verify:

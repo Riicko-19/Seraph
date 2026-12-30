@@ -500,17 +500,18 @@ def test_size_cap_aborts_mid_download():
     class Endless:
         headers = {"Content-Type": "application/pdf"}
 
-        def iter_content(self, chunk_size):
-            while True:
-                yield b"\x00" * chunk_size
+        class raw:
+            @staticmethod
+            def read1(amt, decode_content):
+                return b"\x00" * amt
 
     with pytest.raises(ContentTooLarge):
         resilience._read_capped(Endless(), max_bytes=256 * 1024, url="https://example.test/big")
 
 
 def test_pdf_page_cap_truncates_and_says_so():
-    PyPDF2 = pytest.importorskip("PyPDF2")
-    writer = PyPDF2.PdfWriter()
+    import pypdf
+    writer = pypdf.PdfWriter()
     for _ in range(5):
         writer.add_blank_page(width=72, height=72)
     import io

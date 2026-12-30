@@ -58,6 +58,7 @@ def source_server():
 def api(tmp_path, monkeypatch):
     """A migrated, empty database and a client bound to it."""
     monkeypatch.setenv("SERAPHS_DB", str(tmp_path / "api.db"))
+    monkeypatch.setenv("ENABLE_SCHEDULER", "false")
     store = Store(create=True)
     import main
 
@@ -105,7 +106,7 @@ def test_dashboard_values_are_empty_until_a_run_produces_them(api, source_server
     before = client.get("/api/metrics").json()
     assert before["snapshots"] == 0
     assert before["obligations_extracted"] == 0
-    assert client.get("/admin/runs").json()["runs"] == []
+    assert client.get("/api/runs").json()["runs"] == []
 
     run_pipeline(["local"], run_id="run-test", store=store,
                  client=LLMClient(providers=[_Stub()], cache=store.llm_cache()))
@@ -113,7 +114,7 @@ def test_dashboard_values_are_empty_until_a_run_produces_them(api, source_server
     after = client.get("/api/metrics").json()
     assert after["snapshots"] == 1
     assert after["obligations_extracted"] == 1
-    assert len(client.get("/admin/runs").json()["runs"]) == 1
+    assert len(client.get("/api/runs").json()["runs"]) == 1
 
 
 def test_obligation_carries_its_provenance(api, source_server):
@@ -152,6 +153,7 @@ def test_health_and_ready_are_not_the_same_question(tmp_path, monkeypatch):
     conn.commit()
     conn.close()
     monkeypatch.setenv("SERAPHS_DB", str(db))
+    monkeypatch.setenv("ENABLE_SCHEDULER", "false")
 
     import main
 

@@ -68,11 +68,10 @@ sources:
   - id: gdpr
     name: "GDPR Portal"
     country: "European Union"
-    url: "https://irdai.gov.in"
+    url: "https://www.edpb.europa.eu/news_en"
     type: html
-    frequency: daily
     priority: high
-    description: "Insurance sector regulations"
+    description: "European Data Protection Board news and guidelines"
   
   - id: pfrda
     name: "Pension Fund Regulatory and Development Authority"
@@ -84,9 +83,8 @@ sources:
   
   - id: cert_in
     name: "Indian Computer Emergency Response Team"
-    url: "https://cert-in.org.in"
+    url: "https://www.cert-in.org.in/"
     type: html
-    frequency: daily
     priority: high
     description: "Cybersecurity directives and alerts"
   
@@ -112,15 +110,12 @@ sources:
 
   - id: federal_register
     name: "US Federal Register"
-    url: "https://www.federalregister.gov"
-    name: Securities and Exchange Board of India
-    url: https://www.sebi.gov.in/sebiweb/other/OtherAction.do?doRecent=yes
-    type: html
+    # The website redirects bots to an "unblock" page served with HTTP 200.
+    # This feed is the supported way in.
+    url: "https://www.federalregister.gov/api/v1/documents.rss?conditions%5Bagencies%5D%5B%5D=securities-and-exchange-commission"
+    type: rss
     priority: critical
-    authority: securities_regulator
-    jurisdiction: India
-    sector: Securities
-    fetch_frequency: 6htion regulations"
+    description: "SEC rules and notices published in the Federal Register"
   
   - id: ecb
     name: "European Central Bank"
@@ -172,6 +167,15 @@ sources:
 
   - id: fca_uk
     name: "Financial Conduct Authority UK"
+    url: "https://www.fca.org.uk/news"
+    type: html
+    priority: high
+    description: "FCA news and publications"
+
+  - id: ofac
+    name: "US Office of Foreign Assets Control"
+    url: "https://ofac.treasury.gov/recent-actions"
+    type: html
     schedule: "0 */6 * * *"  # Every 6 hours
     priority: critical
     parser: ofac_sanctions
@@ -189,17 +193,6 @@ sources:
     enabled: true
     description: "FATF guidelines on AML/CFT"
     
-  - id: cert_in
-    name: "Indian Computer Emergency Response Team"
-    country: "India"
-    url: "https://www.cert-in.org.in/"
-    type: html
-    schedule: "0 0 * * *"  # Daily
-    priority: medium
-    parser: generic_html
-    enabled: true
-    description: "CERT-In cybersecurity advisories"
-
 # =============================================================================
 # GLOBAL SETTINGS
 # =============================================================================
