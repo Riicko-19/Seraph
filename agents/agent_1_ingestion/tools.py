@@ -5,7 +5,9 @@ Agent 1: Discovery & Ingestion
 Security: All tools validate inputs, sanitize URLs, and have rate limits.
 """
 
+import codecs
 import hashlib
+import re
 import time
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple
@@ -13,12 +15,9 @@ from urllib.parse import urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
-try:
-    import PyPDF2
-    PYPDF2_AVAILABLE = True
-except ImportError:
-    PYPDF2_AVAILABLE = False
+from bs4.dammit import EncodingDetector
 import feedparser
+import pypdf
 from pydantic import BaseModel, HttpUrl
 
 from seraphs.resilience import (
@@ -42,6 +41,24 @@ class FetchResult(BaseModel):
     content_type: str
     encoding: str
     fetch_time: float
+
+
+def detect_encoding(body: bytes, content_type: str) -> str:
+    """Charset from the header, else from the page's own <meta>, else UTF-8.
+
+    `requests` answers ISO-8859-1 when the header names no charset, which turns
+    every rupee sign and curly quote on a UTF-8 page into mojibake. Names Python
+    does not know are skipped rather than raising LookupError at decode time.
+    """
+    header = re.search(r"charset=[\"']?([\w.:-]+)", content_type, re.I)
+    for name in (header and header.group(1),
+                 EncodingDetector.find_declared_encoding(body, is_html=True)):
+        try:
+            if name:
+                return codecs.lookup(name).name
+        except LookupError:
+            continue
+    return "utf-8"
 
 
 # =============================================================================
@@ -95,7 +112,7 @@ def fetch_html(
             content=body,
             headers=dict(response.headers),
             content_type=response.headers.get('Content-Type', 'text/html'),
-            encoding=response.encoding or 'utf-8',
+            encoding=detect_encoding(body, response.headers.get('Content-Type', '')),
             fetch_time=fetch_time,
         )
 
@@ -220,9 +237,9 @@ def fetch_rss(feed_url: str) -> List[Dict]:
 
 def extract_text_pdf(pdf_bytes: bytes, max_pages: int = MAX_PDF_PAGES) -> str:
     """
-    Extract text from PDF using PyPDF2, up to `max_pages`.
+    Extract text from PDF using pypdf, up to `max_pages`.
 
-    The cap is a CPU guard, not a memory one: PyPDF2 extraction is roughly
+    The cap is a CPU guard, not a memory one: pypdf extraction is roughly
     linear per page and a 4,000-page annual report would hold the single worker
     for the length of the run window. Truncation is announced in the text and
     logged, because a silently shortened document read as if it were whole is
@@ -237,13 +254,10 @@ def extract_text_pdf(pdf_bytes: bytes, max_pages: int = MAX_PDF_PAGES) -> str:
     """
     import io
 
-    if not PYPDF2_AVAILABLE:
-        raise ImportError("PyPDF2 not installed. Run: pip install PyPDF2")
-
     logger.info("extracting_pdf_text", size=len(pdf_bytes))
 
     pdf_file = io.BytesIO(pdf_bytes)
-    pdf_reader = PyPDF2.PdfReader(pdf_file)
+    pdf_reader = pypdf.PdfReader(pdf_file)
     total_pages = len(pdf_reader.pages)
     truncated = total_pages > max_pages
 

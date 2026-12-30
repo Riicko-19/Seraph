@@ -15,7 +15,7 @@ import {
 import { API_URL } from '../config';
 
 const agents = [
-    { id: 1, name: 'Discovery & Ingestion', icon: Database, desc: 'Monitors 20+ regulatory sources in real-time', color: '#3B82F6' },
+    { id: 1, name: 'Discovery & Ingestion', icon: Database, desc: 'Fetches regulator pages on a schedule', color: '#3B82F6' },
     { id: 2, name: 'Authenticity Oracle', icon: Shield, desc: 'Verifies document authenticity and integrity', color: '#8B5CF6' },
     { id: 3, name: 'Diff & Change Classifier', icon: GitCompare, desc: 'Classifies document changes and diffs', color: '#EC4899' },
     { id: 4, name: 'Legal Intelligence LLM', icon: Brain, desc: 'Extracts obligations using AI', color: '#F59E0B' },
@@ -66,8 +66,8 @@ export const Dashboard = () => {
         <div className="min-h-screen bg-gray-900 text-white">
             {/* Background Paths Hero Section */}
             <BackgroundPaths
-                title="Stored on Cardano blockchain"
-                subtitle="The Future of Regulatory Compliance is Here"
+                title="Regulatory change, with receipts"
+                subtitle="Every obligation is quoted from its source and checked against it"
             />
 
             {/* Scroll Animation Section */}
@@ -219,7 +219,7 @@ export const Dashboard = () => {
                         className="text-center text-white drop-shadow-2xl w-full max-w-4xl mx-auto"
                     >
                         <h2 className="text-2xl md:text-3xl lg:text-4xl font-bold bg-gradient-to-r from-indigo-400 via-purple-400 to-pink-400 bg-clip-text text-transparent leading-tight">
-                            One brain can make mistakes.<br />Twelve minds working together don't.
+                            Models make mistakes.<br />Every citation is checked against the source.
                         </h2>
                     </motion.div>
                 </div>

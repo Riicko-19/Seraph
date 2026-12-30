@@ -1,6 +1,6 @@
 import { motion } from 'framer-motion';
 import { useNavigate } from 'react-router-dom';
-import { GitCompare, ArrowLeft, TrendingUp, FileText, AlertCircle } from 'lucide-react';
+import { GitCompare, ArrowLeft, FileText, AlertCircle } from 'lucide-react';
 import { Card } from '../components/ui/card';
 
 export const Agent3 = () => {
@@ -81,30 +81,8 @@ export const Agent3 = () => {
 
           <div className="space-y-6">
             <Card className="bg-gray-800/50 border-gray-700 p-6">
-              <h3 className="text-xl font-semibold mb-4 flex items-center gap-2">
-                <TrendingUp className="w-5 h-5 text-pink-500" />
-                Change Analysis
-              </h3>
-              <div className="space-y-4">
-                <div>
-                  <div className="flex justify-between mb-2">
-                    <span className="text-gray-400">Changes Analyzed</span>
-                    <span className="font-bold">342</span>
-                  </div>
-                </div>
-                <div>
-                  <div className="flex justify-between mb-2">
-                    <span className="text-gray-400">Critical Changes</span>
-                    <span className="font-bold text-red-400">12</span>
-                  </div>
-                </div>
-                <div>
-                  <div className="flex justify-between mb-2">
-                    <span className="text-gray-400">Accuracy Rate</span>
-                    <span className="font-bold text-green-400">94%</span>
-                  </div>
-                </div>
-              </div>
+              <h3 className="text-xl font-semibold mb-4">Change analysis</h3>
+              <p className="text-gray-400">Each assessment is written to the run log. Totals are not stored yet, so none are shown here.</p>
             </Card>
           </div>
         </div>

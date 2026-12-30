@@ -68,11 +68,21 @@ class IngestionAgent:
         url = tools.validate_url(spec.url)
         raw, text, content_type, meta = self._fetch(spec.type, url)
 
-        sha256 = tools.compute_sha256(raw)
-
         # Read the previous hash BEFORE writing this one. This ordering is the
         # whole fix; see the module docstring.
-        previous_hash = self.store.last_hash(spec.id)
+        last = self.store.last_snapshot(spec.id)
+        previous_hash = last.sha256 if last else None
+
+        # Same visible text means same regulation. Raw bytes differ on every
+        # read of an ASP.NET page (ViewState, session tokens), and hashing those
+        # reported a "change" -- and paid for an extraction -- every run.
+        if last is not None and last.text == text:
+            self.store.record_fetch_outcome(spec.id, ok=True)
+            logger.info("fetch_complete", source_id=spec.id, snapshot_id=last.snapshot_id,
+                        changed=False, first_fetch=False, stored=False)
+            return last.model_copy(update={"previous_hash": last.sha256})
+
+        sha256 = tools.compute_sha256(raw)
 
         snapshot = Snapshot(
             snapshot_id=f"snap-{spec.id}-{now_utc().strftime('%Y%m%d%H%M%S')}-{sha256[:8]}",
@@ -90,6 +100,13 @@ class IngestionAgent:
         )
 
         stored = self.store.save_snapshot(snapshot)
+        if not stored and previous_hash is not None:
+            # Reverted to a version we already hold. Carry on under the stored
+            # row's id; the one minted above exists nowhere in the database.
+            existing = self.store.snapshot_by_hash(spec.id, sha256)
+            assert existing is not None
+            self.store.mark_live_again(existing.snapshot_id, previous_hash)
+            snapshot = existing.model_copy(update={"previous_hash": previous_hash})
         self.store.record_fetch_outcome(spec.id, ok=True)
 
         logger.info(

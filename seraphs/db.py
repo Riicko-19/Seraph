@@ -1,5 +1,5 @@
 """
-The durable store. SQLite, SQLAlchemy 2.0, seven tables.
+The durable store. SQLite, SQLAlchemy 2.0, eight tables.
 
 Load is 18 sources every 6 hours -- 72 events a day. SQLite in WAL mode
 handles that with room to spare, and it does it without a daemon to keep
@@ -46,12 +46,15 @@ from sqlalchemy import (
     UniqueConstraint,
     create_engine,
     event,
+    func,
     select,
 )
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
 from seraphs import metrics
+from seraphs.llm import CostBudget
 from seraphs.models import (
     BreakerState,
     Snapshot,
@@ -63,7 +66,8 @@ from seraphs.models import (
 from seraphs.resilience import breaker_after, breaker_gate
 
 DEFAULT_DB_PATH = "seraphs.db"
-DEFAULT_BLOB_DIR = "blobs"
+DEFAULT_BLOB_DIR = "blobs"   # sibling of the database file, see Store.__init__
+BACKUPS_KEPT = 7
 
 # How long a claimed work item stays claimed without a heartbeat. Long enough
 # that a slow-but-alive stage is never stolen, short enough that a crashed one
@@ -166,6 +170,10 @@ class SnapshotRow(Base):
 
     previous_hash: Mapped[Optional[str]] = mapped_column(String(64))
     fetched_at: Mapped[datetime] = mapped_column(UtcDateTime, default=now_utc, nullable=False)
+    # `fetched_at` is when this content was FIRST captured and never moves. This
+    # is when it last became the live version: a page that goes A -> B -> A has
+    # two rows, and without it B stays "latest" forever.
+    last_seen_at: Mapped[Optional[datetime]] = mapped_column(UtcDateTime)
     meta_json: Mapped[Optional[str]] = mapped_column(Text)
 
     def to_model(self) -> Snapshot:
@@ -263,6 +271,14 @@ class LLMCacheRow(Base):
     created_at: Mapped[datetime] = mapped_column(UtcDateTime, default=now_utc, nullable=False)
 
 
+class LLMSpend(Base):
+    """Model spend per UTC day. The ceiling is daily, so it must outlive a run."""
+    __tablename__ = "llm_spend"
+
+    day: Mapped[str] = mapped_column(String(10), primary_key=True)
+    usd: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+
+
 class DeadLetter(Base):
     """Terminal failures. Kept whole so a fixed bug can be replayed against them."""
     __tablename__ = "dead_letters"
@@ -357,6 +373,35 @@ class SqlLLMCache(MutableMapping[str, str]):
             return len(list(s.scalars(select(LLMCacheRow.key))))
 
 
+class DailyBudget(CostBudget):
+    """`CostBudget` whose running total lives in `llm_spend`, keyed by UTC day.
+
+    The in-memory one starts at zero with every `LLMClient`, i.e. every run, so
+    the "daily" ceiling was really a per-run ceiling.
+    """
+
+    def __init__(self, session_factory: sessionmaker[Session], daily_limit_usd: float):
+        super().__init__(daily_limit_usd=daily_limit_usd)
+        self._sf = session_factory
+
+    @staticmethod
+    def _today() -> str:
+        return now_utc().date().isoformat()
+
+    def check(self) -> None:
+        with self._sf() as s:
+            row = s.get(LLMSpend, self._today())
+            self.spent_usd = row.usd if row else 0.0
+        super().check()
+
+    def record(self, usd: float) -> None:
+        with self._sf() as s:
+            stmt = sqlite_insert(LLMSpend).values(day=self._today(), usd=usd)
+            s.execute(stmt.on_conflict_do_update(
+                index_elements=[LLMSpend.day], set_={"usd": LLMSpend.usd + usd}))
+            s.commit()
+
+
 # =============================================================================
 # Seeding
 # =============================================================================
@@ -416,14 +461,17 @@ class Store:
         self,
         db_path: str | None = None,
         *,
-        blob_dir: str | Path = DEFAULT_BLOB_DIR,
+        blob_dir: str | Path | None = None,
         create: bool = True,
     ):
         # `SERAPHS_DB` already redirects Alembic (see migrations/env.py); it has
         # to redirect the application too, or `alembic upgrade head` and the
         # code it migrates for point at different files.
         self.db_path = db_path or os.getenv("SERAPHS_DB", DEFAULT_DB_PATH)
-        self.blob_dir = Path(blob_dir)
+        # Beside the database, not in the working directory: on a host with a
+        # mounted disk the database is on the disk and the cwd is not, so blobs
+        # (the raw evidence) vanished on every redeploy.
+        self.blob_dir = Path(blob_dir) if blob_dir else Path(self.db_path).parent / DEFAULT_BLOB_DIR
         # Per-store so a deployment whose stages are fast can hold shorter
         # leases (a crash is then noticed in seconds, not minutes) without
         # every call site passing the number.
@@ -477,6 +525,10 @@ class Store:
 
     def llm_cache(self) -> SqlLLMCache:
         return SqlLLMCache(self.session_factory)
+
+    def llm_budget(self) -> DailyBudget:
+        return DailyBudget(self.session_factory,
+                           float(os.getenv("LLM_DAILY_BUDGET_USD") or CostBudget.daily_limit_usd))
 
     def close(self) -> None:
         self.engine.dispose()
@@ -566,7 +618,8 @@ class Store:
             row = s.scalars(
                 select(SnapshotRow)
                 .where(SnapshotRow.source_id == source_id)
-                .order_by(SnapshotRow.fetched_at.desc(), SnapshotRow.id.desc())
+                .order_by(func.coalesce(SnapshotRow.last_seen_at, SnapshotRow.fetched_at).desc(),
+                          SnapshotRow.id.desc())
                 .limit(1)
             ).first()
             return row.to_model() if row else None
@@ -593,6 +646,15 @@ class Store:
                 snap = snap.model_copy(update={"blob_path": str(self.write_blob(snap.sha256, raw))})
             s.add(SnapshotRow.from_model(snap))
         return True
+
+    def mark_live_again(self, snapshot_id: str, previous_hash: str) -> None:
+        """The source reverted to content we already hold. `UNIQUE(source_id,
+        sha256)` means there is no second row to insert, so move this one."""
+        with self.session() as s:
+            row = s.scalars(
+                select(SnapshotRow).where(SnapshotRow.snapshot_id == snapshot_id)
+            ).one()
+            row.last_seen_at, row.previous_hash = now_utc(), previous_hash
 
     def snapshot_by_hash(self, source_id: str, sha256: str) -> Optional[Snapshot]:
         """Exactly one row can match, by UNIQUE(source_id, sha256)."""
@@ -711,6 +773,22 @@ class Store:
             ).first()
             return (row.state, row.snapshot_id) if row else (None, None)
 
+    def extraction_done(self, snapshot_id: str) -> bool:
+        """Has ANY run finished extracting this content?
+
+        This, not "did the page change since last fetch", decides whether to
+        extract. A run that fetched a new circular and then lost the model left
+        a page that looks unchanged to every later run.
+        """
+        with self.session() as s:
+            return s.scalars(
+                select(WorkItem.id).where(
+                    WorkItem.stage == Stage.EXTRACT.value,
+                    WorkItem.state == WorkState.DONE.value,
+                    WorkItem.snapshot_id == snapshot_id,
+                ).limit(1)
+            ).first() is not None
+
     # -- leases ------------------------------------------------------------
 
     def claim(
@@ -791,8 +869,6 @@ class Store:
 
     def work_item_counts(self) -> dict[str, int]:
         """Ledger census, and the source of the `work_items_by_state` gauge."""
-        from sqlalchemy import func
-
         with self.session() as s:
             counts = dict(
                 s.execute(select(WorkItem.state, func.count()).group_by(WorkItem.state)).all()
@@ -889,6 +965,42 @@ class Store:
             s.flush()
             return item.id
 
+    def pending_replays(self) -> list[str]:
+        """Source ids with a replay waiting. Replays are the NULL-run_id rows."""
+        with self.session() as s:
+            return list(s.scalars(
+                select(WorkItem.source_id).where(
+                    WorkItem.run_id.is_(None),
+                    WorkItem.source_id.is_not(None),
+                    WorkItem.state == WorkState.PENDING.value,
+                ).distinct()
+            ))
+
+    def settle_source(self, source_id: str, *, run_id: str, state: WorkState,
+                      error: str | None = None) -> None:
+        """A run just processed this source: close the replays waiting on it.
+
+        On success, failures left by EARLIER runs are closed too -- the work
+        they record has now been done. This run's own letters stay open.
+        """
+        with self.session() as s:
+            s.execute(
+                WorkItem.__table__.update()
+                .where(WorkItem.run_id.is_(None), WorkItem.source_id == source_id,
+                       WorkItem.state == WorkState.PENDING.value)
+                .values(state=state.value, last_error=error, next_attempt_at=None,
+                        attempts=WorkItem.attempts + 1, updated_at=now_utc())
+            )
+            if state is WorkState.DONE:
+                s.execute(
+                    DeadLetter.__table__.update()
+                    .where(DeadLetter.source_id == source_id,
+                           DeadLetter.replayed_at.is_(None),
+                           DeadLetter.fault.is_distinct_from("fabrication"),
+                           DeadLetter.run_id.is_distinct_from(run_id))
+                    .values(replayed_at=now_utc())
+                )
+
     # -- read models (what the API serves) ---------------------------------
     #
     # These live here rather than in `main.py` so a route handler is a call and
@@ -922,8 +1034,6 @@ class Store:
         produced without model judgement is not the same fact as one produced
         with it, and a compliance dashboard that adds them together is lying.
         """
-        from sqlalchemy import func
-
         def count(model, *where) -> int:
             return int(s.scalar(select(func.count()).select_from(model).where(*where)) or 0)
 
@@ -944,7 +1054,10 @@ class Store:
                 "avg_confidence": s.scalar(select(func.avg(ObligationRow.confidence))),
                 "rejected_citations": count(DeadLetter, DeadLetter.fault == "fabrication"),
                 "runs": count(Run),
-                "dead_letters_open": count(DeadLetter, DeadLetter.replayed_at.is_(None)),
+                # Rejected citations are counted above and can never be
+                # replayed, so including them here made this only ever grow.
+                "dead_letters_open": count(DeadLetter, DeadLetter.replayed_at.is_(None),
+                                           DeadLetter.fault.is_distinct_from("fabrication")),
                 "last_run": None if last_run is None else {
                     "run_id": last_run.run_id,
                     "outcome": last_run.outcome,
@@ -1004,8 +1117,6 @@ class Store:
         `{stage: {state: count}}` -- the per-stage outcome, from the ledger the
         pipeline actually wrote, rather than a summary the run reported about
         itself."""
-        from sqlalchemy import func
-
         with self.session_factory() as s:
             runs = list(s.scalars(select(Run).order_by(Run.started_at.desc()).limit(limit)))
             stages: dict[str, dict[str, dict[str, int]]] = {}
@@ -1046,27 +1157,49 @@ class Store:
 
     # -- backup ------------------------------------------------------------
 
-    def vacuum_into(self, directory: str | Path = "backups") -> Path:
+    def vacuum_into(self, directory: str | Path | None = None) -> Path:
         """Consistent on-line backup to a timestamped file.
 
         `VACUUM INTO` is SQLite's own snapshot: it holds a read transaction, so
         it is safe while the pipeline is writing, and it produces a single
         compacted file with no WAL to reunite. Copying the .db out from under
         WAL is the thing that silently produces a truncated backup.
+
+        Keeps the newest `BACKUPS_KEPT`; unpruned nightly copies fill the disk
+        the live database is on.
         """
-        target = Path(directory) / f"seraphs-{now_utc().strftime('%Y%m%dT%H%M%SZ')}.db"
+        directory = Path(directory) if directory else Path(self.db_path).parent / "backups"
+        target = directory / f"seraphs-{now_utc().strftime('%Y%m%dT%H%M%SZ')}.db"
         target.parent.mkdir(parents=True, exist_ok=True)
         with self.engine.connect() as conn:
             # No bind parameters: VACUUM INTO takes a literal. The path is ours,
             # not user input, and the quote-doubling keeps it valid anyway.
             conn.exec_driver_sql(f"VACUUM INTO '{str(target).replace(chr(39), chr(39) * 2)}'")
+        for old in sorted(directory.glob("seraphs-*Z.db"))[:-BACKUPS_KEPT]:
+            old.unlink()
         return target
 
     def save_obligations(self, records: Iterable[Any]) -> int:
-        """Persist ObligationRecord models."""
+        """Persist ObligationRecord models, skipping ones this source already has.
+
+        Extraction reads the whole document, so one new clause re-extracts every
+        old one. Returns how many were NEW.
+        ponytail: exact match on the quote; the same clause quoted with a
+        different boundary is a second row. Fuzzy-match if that shows up.
+        """
         n = 0
         with self.session() as s:
+            seen: dict[str, set[str]] = {}
             for r in records:
+                if r.snapshot_id not in seen:
+                    siblings = select(SnapshotRow.snapshot_id).where(
+                        SnapshotRow.source_id == select(SnapshotRow.source_id)
+                        .where(SnapshotRow.snapshot_id == r.snapshot_id).scalar_subquery())
+                    seen[r.snapshot_id] = set(s.scalars(
+                        select(ObligationRow.text).where(ObligationRow.snapshot_id.in_(siblings))))
+                if r.text in seen[r.snapshot_id]:
+                    continue
+                seen[r.snapshot_id].add(r.text)
                 s.add(ObligationRow(
                     snapshot_id=r.snapshot_id, text=r.text, summary=r.summary,
                     obligation_type=r.obligation_type, evidence_ref=r.evidence_ref,
@@ -1080,7 +1213,7 @@ class Store:
 __all__ = [
     "Base", "Store", "SeedReport", "SqlLLMCache", "UtcDateTime",
     "Run", "Source", "SnapshotRow", "WorkItem", "ObligationRow",
-    "LLMCacheRow", "DeadLetter",
+    "LLMCacheRow", "LLMSpend", "DailyBudget", "DeadLetter",
     "make_engine", "parse_sources_yaml",
     "DEFAULT_DB_PATH", "DEFAULT_BLOB_DIR", "LEASE_SECONDS",
 ]

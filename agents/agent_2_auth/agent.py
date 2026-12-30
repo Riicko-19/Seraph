@@ -39,9 +39,12 @@ class AuthenticityAgent:
         tls_proof_result = tools.tls_proof(url, content_hash)
         cert_result = tools.cert_chain_verify(url)
         # The snapshot we just fetched is sample one. One extra request, not three.
-        consensus_result = tools.multi_fetch_consensus(url, n=1, known_text=snapshot.text)
+        # Only html re-reads to the same text we stored; pdf and rss are reformatted on
+        # ingest, so comparing them would report a mismatch every time.
+        consensus_result = tools.multi_fetch_consensus(
+            url, n=1, known_text=snapshot.text if snapshot.type == "html" else None)
 
-        domain = urlparse(url).netloc
+        domain = urlparse(url).hostname or ""  # netloc keeps the port, which DNS rejects
         dns_result = tools.dns_verification(domain)
         auth_check = tools.domain_authenticity_check(domain)
 

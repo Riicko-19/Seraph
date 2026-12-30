@@ -1,5 +1,10 @@
 # Seraphs — Regulatory Compliance Monitoring
 
+**Live site: https://seraph-eosin-pi.vercel.app**
+
+The data panels show a dash until the API is deployed and `VITE_API_URL` points
+at it (see [Deployment](#deployment)).
+
 Seraphs fetches regulatory publications, hashes them for tamper-evidence, and
 detects what changed between versions. Longer term it is meant to extract legal
 obligations and produce compliance action plans.
@@ -16,7 +21,8 @@ directory names.
 | `agents/agent_2_auth` | Real, and deliberately model-free. TLS proof, certificate chain, multi-fetch consensus, Merkle roots. |
 | `agents/agent_3_diff` | Real. Textual diffing between snapshots. The pipeline replaces its line-count severity score with a model judgement, and falls back to it when no model is reachable. |
 | `agents/agent_6_kg`, `agent_7_oracle`, `agent_8_remediation`, `agent_10_ui`, `agent_11_ops` | Not wired into the pipeline. Treat as unverified. |
-| `frontend/` | React/Vite dashboard. Renders against `api_backend.py`, which serves generated numbers, not live pipeline results. |
+| `main.py` | FastAPI over the store. Runs the scheduled pipeline in-process when `ENABLE_SCHEDULER=true`. |
+| `frontend/` | React/Vite dashboard over `main.py`. Several agent pages still describe features that were never built; those carry a "not shipped" banner. |
 | `docs/` | Design documents and phase plans. They describe intent, not shipped behaviour. |
 
 No blockchain anchoring, zero-knowledge proof, Neo4j, or Postgres code is
@@ -58,14 +64,15 @@ python -m seraphs.pipeline rbi sebi   # named sources
 ```
 
 Each source goes through ingest → auth → diff → extract, and each stage writes
-its outcome to the `work_items` ledger. Re-running with the same `run_id`
-resumes: stages already marked `done` are skipped, so a crash costs neither a
-re-fetch nor a second bill for the same extraction.
+its outcome to the `work_items` ledger. Extraction runs for any page version
+that no earlier run finished extracting, so after a crash or a model outage the
+next run picks the work up. Model answers are cached, so it is not paid for
+twice.
 
 Three things this run will not do:
 
 - **Fail because one source failed.** A dead source is a `dead_letters` row and
-  a `failed` work item. The other seventeen still run.
+  a `failed` work item. The others still run.
 - **Invent an obligation.** With no API key set, extraction is marked
   `degraded`, the provider chain that was tried is recorded, and **zero**
   obligations are written. Every obligation row carries `produced_by`.
@@ -86,19 +93,27 @@ python -m pytest tests/ -q
 `tests/test_pipeline.py` runs the pipeline end to end against a stub provider —
 no network, no API key — and checks the guarantees above. `tests/test_llm_layer.py`
 covers the LLM layer with injected fake providers. `tests/test_contract.py`
-covers the stage contracts and the ledger. `tests/test_agent_1.py` covers
+covers the stage contracts and the ledger. `tests/test_regressions.py` has one
+test per failure found by attacking the system. `tests/test_agent_1.py` covers
 Agent 1's tools.
 
 ## Configuration
 
-Copy `.env.example` to `.env`. For anything LLM-backed, `GOOGLE_API_KEY` is the
+Copy `.env.example` to `.env`; the pipeline, the scheduler and the API all load it. For anything LLM-backed, `GOOGLE_API_KEY` is the
 only required key; Gemini is the configured primary provider. The Anthropic and
 OpenAI SDKs are imported lazily and are not installed by default — add them to
 `requirements.txt` if you want those fallbacks. Without any key the pipeline
 still runs; it degrades rather than fabricating.
 
+`LLM_DAILY_BUDGET_USD` (default 5) caps model spend per UTC day across all runs.
+
 `SERAPHS_DB` overrides the database path for both the application and
-`alembic upgrade head`.
+`alembic upgrade head`. Blobs and backups are kept beside that file.
+
+`/admin/*` needs `Authorization: Bearer $SERAPHS_ADMIN_TOKEN` and answers 503
+until that variable is set.
+
+Upgrading an existing database: run `alembic upgrade head` first.
 
 ## Deployment
 
@@ -125,14 +140,20 @@ previous behaviour of silently calling a hardcoded Railway host nobody owns.
 
 ### Backend on Render
 
-`render.yaml` is a Blueprint — point Render at the repo and it reads it. Two
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/Riicko-19/Seraph)
+
+`render.yaml` is a Blueprint — point Render at the repo and it reads it. Three
 details there are load-bearing:
 
 - **The disk.** The store is SQLite. Without the mounted disk the database sits
   on ephemeral container storage and every redeploy starts from an empty
   ledger, which looks exactly like a working deploy. This is why the blueprint
   asks for a paid instance type.
-- **Migrations run before start.** `/ready` compares the applied Alembic
+- **The scheduler runs inside the API** (`ENABLE_SCHEDULER=true`, one worker).
+  Render lets only one service mount a disk, so a separate worker could not
+  reach the database.
+- **Migrations run in the start command**, because Render's pre-deploy step
+  cannot see the disk. `/ready` compares the applied Alembic
   revision against head and returns 503 until they match, so the service would
   otherwise stay alive and permanently not-ready.
 
